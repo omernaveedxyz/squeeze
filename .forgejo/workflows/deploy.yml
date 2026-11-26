@@ -1,8 +1,7 @@
 name: deploy
 
 # Cloudflare Pages: every branch and pull request gets a preview URL
-# (for this project: <branch>.squeeze-6mi.pages.dev); pushes to main update the
-# production URL and attach squeeze.omernaveed.dev.
+# (<branch>.<project>.pages.dev); pushes to main update the production URL.
 # Keep Cloudflare Access enabled on the preview domain so previews stay private.
 
 on:
@@ -55,30 +54,3 @@ jobs:
           fi
           npx --yes wrangler@latest pages project create "$project" --production-branch main || true
           npx --yes wrangler@latest pages deploy dist --project-name "$project" --branch "$branch"
-
-      - name: Attach production custom domain
-        if: hashFiles('dist/**') != ''
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          if [ "${FORGEJO_EVENT_NAME}" != "push" ] || [ "${FORGEJO_REF_NAME}" != "main" ]; then
-            echo "Skipping custom domain; it is only attached on main."
-            exit 0
-          fi
-          project="$(printf '%s' "${FORGEJO_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
-          domain="squeeze.omernaveed.dev"
-          api="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${project}/domains"
-          existing="$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" "$api" || true)"
-          if printf '%s' "$existing" | jq -e --arg domain "$domain" '.result[]? | select(.name == $domain)' >/dev/null 2>&1; then
-            echo "Custom domain ${domain} is already attached."
-            exit 0
-          fi
-          echo "Attaching ${domain} to ${project}..."
-          if ! curl -fsS -X POST "$api" \
-            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"name\":\"${domain}\"}" >/dev/null; then
-            echo "WARNING: Could not attach ${domain} automatically."
-            echo "Add it once in Cloudflare Dashboard -> Workers & Pages -> ${project} -> Custom domains."
-          fi
