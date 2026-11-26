@@ -35,7 +35,9 @@ npm run preview
 ## Deployment
 
 CI runs on every branch and pull request and deploys a private preview at
-`<branch>.squeeze.pages.dev`. Merging to `main` updates production at
+`<branch>.squeeze-6mi.pages.dev` (the Pages project is named `squeeze`; Cloudflare
+assigned the `squeeze-6mi` pages.dev subdomain because `squeeze.pages.dev` was
+already taken). Merging to `main` updates production at
 <https://squeeze.omernaveed.dev>.
 
 The deploy workflow attaches `squeeze.omernaveed.dev` to the Cloudflare Pages

@@ -1,7 +1,8 @@
 name: deploy
 
 # Cloudflare Pages: every branch and pull request gets a preview URL
-# (<branch>.<project>.pages.dev); pushes to main update the production URL.
+# (for this project: <branch>.squeeze-6mi.pages.dev); pushes to main update the
+# production URL and attach squeeze.omernaveed.dev.
 # Keep Cloudflare Access enabled on the preview domain so previews stay private.
 
 on:
