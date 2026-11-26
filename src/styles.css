@@ -461,6 +461,11 @@ svg {
   cursor: ew-resize;
 }
 
+.compare.is-placeholder {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .compare-image {
   position: absolute;
   inset: 0;

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
 import { CollapseIcon, ExpandIcon, LogoIcon, Spinner } from './Icons';
 
@@ -82,81 +83,92 @@ export function CompareSlider({
     '--ar': String(Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 4 / 3),
   } as CSSProperties;
 
-  return (
-    <div className="compare-frame">
-      <div
-        ref={frameRef}
-        className={`compare${compressedUrl ? ' is-comparable' : ''}${expanded ? ' is-expanded' : ''}`}
-        style={style}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-      >
-        {compressedUrl && originalUrl ? (
-          <>
-            <img className="compare-image" src={compressedUrl} alt="Compressed preview" draggable={false} />
-            <div
-              className="compare-original"
-              style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}
-            >
-              <img className="compare-image" src={originalUrl} alt="Original preview" draggable={false} />
-            </div>
-            <div className="compare-divider" style={{ left: `${position}%` }}>
-              <button
-                type="button"
-                className="compare-handle"
-                role="slider"
-                aria-label="Before and after comparison"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(position)}
-                aria-valuetext={`${Math.round(position)} percent original`}
-                onKeyDown={handleKeyDown}
-              >
-                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="m10 8-4 4 4 4M14 8l4 4-4 4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </button>
-            </div>
-            <span className="compare-tag compare-tag-left">Original</span>
-            <span className="compare-tag compare-tag-right">Compressed</span>
-          </>
-        ) : originalUrl ? (
-          <img className="compare-image" src={originalUrl} alt="Original preview" draggable={false} />
-        ) : (
-          <div className="compare-placeholder">
-            <LogoIcon />
-          </div>
-        )}
-
-        {originalUrl && (
-          <button
-            type="button"
-            className="compare-expand"
-            aria-label={expanded ? 'Close full-screen comparison' : 'Open full-screen comparison'}
-            aria-expanded={expanded}
-            title={expanded ? 'Close full-screen comparison (Esc)' : 'Full-screen comparison'}
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.stopPropagation();
-              setExpanded((value) => !value);
-            }}
+  const compareNode = (
+    <div
+      ref={frameRef}
+      className={`compare${compressedUrl ? ' is-comparable' : ''}${expanded ? ' is-expanded' : ''}`}
+      style={style}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+    >
+      {compressedUrl && originalUrl ? (
+        <>
+          <img className="compare-image" src={compressedUrl} alt="Compressed preview" draggable={false} />
+          <div
+            className="compare-original"
+            style={{ clipPath: `inset(0 ${100 - position}% 0 0)` }}
           >
-            {expanded ? <CollapseIcon /> : <ExpandIcon />}
-            <span>{expanded ? 'Close' : 'Expand'}</span>
-          </button>
-        )}
-
-        {expanded && <span className="compare-esc">Esc to close</span>}
-
-        {loading && (
-          <div className="compare-loading" role="status">
-            <Spinner />
-            <span>{hasResult ? 'Recompressing…' : 'Compressing…'}</span>
+            <img className="compare-image" src={originalUrl} alt="Original preview" draggable={false} />
           </div>
-        )}
-      </div>
+          <div className="compare-divider" style={{ left: `${position}%` }}>
+            <button
+              type="button"
+              className="compare-handle"
+              role="slider"
+              aria-label="Before and after comparison"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(position)}
+              aria-valuetext={`${Math.round(position)} percent original`}
+              onKeyDown={handleKeyDown}
+            >
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="m10 8-4 4 4 4M14 8l4 4-4 4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          </div>
+          <span className="compare-tag compare-tag-left">Original</span>
+          <span className="compare-tag compare-tag-right">Compressed</span>
+        </>
+      ) : originalUrl ? (
+        <img className="compare-image" src={originalUrl} alt="Original preview" draggable={false} />
+      ) : (
+        <div className="compare-placeholder">
+          <LogoIcon />
+        </div>
+      )}
+
+      {originalUrl && (
+        <button
+          type="button"
+          className="compare-expand"
+          aria-label={expanded ? 'Close full-screen comparison' : 'Open full-screen comparison'}
+          aria-expanded={expanded}
+          title={expanded ? 'Close full-screen comparison (Esc)' : 'Full-screen comparison'}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation();
+            setExpanded((value) => !value);
+          }}
+        >
+          {expanded ? <CollapseIcon /> : <ExpandIcon />}
+          <span>{expanded ? 'Close' : 'Expand'}</span>
+        </button>
+      )}
+
+      {expanded && <span className="compare-esc">Esc to close</span>}
+
+      {loading && (
+        <div className="compare-loading" role="status">
+          <Spinner />
+          <span>{hasResult ? 'Recompressing…' : 'Compressing…'}</span>
+        </div>
+      )}
     </div>
   );
+
+  if (expanded) {
+    return (
+      <>
+        <div className="compare-frame" aria-hidden="true">
+          <div className="compare is-placeholder" style={style} />
+        </div>
+        {createPortal(compareNode, document.body)}
+      </>
+    );
+  }
+
+  return <div className="compare-frame">{compareNode}</div>;
 }
