@@ -19,12 +19,23 @@ export function CompareSlider({
   hasResult,
 }: CompareSliderProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const expandButtonRef = useRef<HTMLButtonElement | null>(null);
+  const hadExpanded = useRef(false);
   const dragging = useRef(false);
   const [position, setPosition] = useState(50);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded) {
+      if (hadExpanded.current) {
+        hadExpanded.current = false;
+        expandButtonRef.current?.focus();
+      }
+      return;
+    }
+
+    hadExpanded.current = true;
+    expandButtonRef.current?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const handleEscape = (event: globalThis.KeyboardEvent) => {
@@ -88,6 +99,9 @@ export function CompareSlider({
       ref={frameRef}
       className={`compare${compressedUrl ? ' is-comparable' : ''}${expanded ? ' is-expanded' : ''}`}
       style={style}
+      role={expanded ? 'dialog' : undefined}
+      aria-modal={expanded ? true : undefined}
+      aria-label={expanded ? 'Full-screen comparison' : undefined}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -132,6 +146,7 @@ export function CompareSlider({
 
       {originalUrl && (
         <button
+          ref={expandButtonRef}
           type="button"
           className="compare-expand"
           aria-label={expanded ? 'Close full-screen comparison' : 'Open full-screen comparison'}
