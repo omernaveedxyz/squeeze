@@ -20,31 +20,16 @@ export function formatBytes(bytes: number): string {
 
 export function niceStep(min: number, max: number): number {
   const span = Math.max(1, max - min);
-  const ideal = span / 30;
-  const steps = [
-    100,
-    250,
-    500,
-    KB,
-    2 * KB,
-    5 * KB,
-    10 * KB,
-    20 * KB,
-    25 * KB,
-    50 * KB,
-    100 * KB,
-    200 * KB,
-    250 * KB,
-    500 * KB,
-    MB,
-    2 * MB,
-    5 * MB,
-    10 * MB,
-  ];
-  for (const step of steps) {
-    if (step >= ideal) return step;
-  }
-  return 10 * MB * Math.ceil(ideal / (10 * MB));
+  // Aim for roughly 200 positions across the range so the slider feels fine
+  // grained without becoming unusable on a mouse.
+  const ideal = span / 200;
+  if (ideal < 100) return Math.max(1, Math.ceil(ideal));
+
+  const magnitude = 10 ** Math.floor(Math.log10(ideal));
+  const normalized = ideal / magnitude;
+  const niceValues = [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
+  const nice = niceValues.find((value) => value >= normalized) ?? 10;
+  return Math.round(nice * magnitude);
 }
 
 export function clamp(value: number, min: number, max: number): number {

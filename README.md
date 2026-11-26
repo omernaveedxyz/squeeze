@@ -7,9 +7,9 @@ No uploads, no accounts, no server-side processing.
 
 - Images: JPEG, PNG, WebP in; JPEG, WebP, or PNG out.
 - PDFs: up to 30 pages, rasterized and rebuilt locally with PDF.js + pdf-lib.
-- Target-size slider with file-size increments (binary search over quality, then
-  resolution).
-- Draggable before/after divider to compare the original and compressed versions.
+- Target-size slider with fine-grained file-size increments (about 200 positions
+  across the range; binary search over quality, then resolution).
+- Draggable before/after divider with a full-screen comparison mode.
 - Per-page preview and navigation for PDFs.
 - All processing happens on-device in a Web Worker / canvas / PDF.js worker.
 

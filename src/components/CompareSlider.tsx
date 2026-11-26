@@ -1,6 +1,6 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
-import { LogoIcon, Spinner } from './Icons';
+import { CollapseIcon, ExpandIcon, LogoIcon, Spinner } from './Icons';
 
 interface CompareSliderProps {
   originalUrl: string | null;
@@ -20,6 +20,21 @@ export function CompareSlider({
   const frameRef = useRef<HTMLDivElement | null>(null);
   const dragging = useRef(false);
   const [position, setPosition] = useState(50);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setExpanded(false);
+    };
+    window.addEventListener('keydown', handleEscape);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', handleEscape);
+    };
+  }, [expanded]);
 
   function updateFromClientX(clientX: number) {
     const frame = frameRef.current;
@@ -63,13 +78,15 @@ export function CompareSlider({
     }
   }
 
-  const style = { '--ar': String(Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 4 / 3) } as CSSProperties;
+  const style = {
+    '--ar': String(Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 4 / 3),
+  } as CSSProperties;
 
   return (
     <div className="compare-frame">
       <div
         ref={frameRef}
-        className={`compare${compressedUrl ? ' is-comparable' : ''}`}
+        className={`compare${compressedUrl ? ' is-comparable' : ''}${expanded ? ' is-expanded' : ''}`}
         style={style}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -112,6 +129,26 @@ export function CompareSlider({
             <LogoIcon />
           </div>
         )}
+
+        {originalUrl && (
+          <button
+            type="button"
+            className="compare-expand"
+            aria-label={expanded ? 'Close full-screen comparison' : 'Open full-screen comparison'}
+            aria-expanded={expanded}
+            title={expanded ? 'Close full-screen comparison (Esc)' : 'Full-screen comparison'}
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              setExpanded((value) => !value);
+            }}
+          >
+            {expanded ? <CollapseIcon /> : <ExpandIcon />}
+            <span>{expanded ? 'Close' : 'Expand'}</span>
+          </button>
+        )}
+
+        {expanded && <span className="compare-esc">Esc to close</span>}
 
         {loading && (
           <div className="compare-loading" role="status">

@@ -475,7 +475,10 @@ export default function App() {
           if (!compressed.hit) {
             setSlider((current) => {
               if (!current || blob.size <= current.min) return current;
-              return { ...current, min: blob.size };
+              const min = blob.size;
+              const span = current.max - min;
+              const step = span > 0 ? Math.max(1, Math.min(niceStep(min, current.max), span)) : 1;
+              return { ...current, min, step };
             });
             if (targetRef.current < blob.size) {
               targetRef.current = blob.size;
@@ -765,7 +768,7 @@ export default function App() {
                 <div className="preview-foot">
                   <SplitIcon />
                   {compressedUrl
-                    ? 'Drag the handle to compare original and compressed.'
+                    ? 'Drag the handle to compare. Use the expand button for a full-screen view.'
                     : 'Generating a compressed preview…'}
                 </div>
               </div>
