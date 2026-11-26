@@ -3,6 +3,10 @@ name: deploy
 # Cloudflare Pages: every branch and pull request gets a preview URL
 # (<branch>.<project>.pages.dev); pushes to main update the production URL.
 # Keep Cloudflare Access enabled on the preview domain so previews stay private.
+#
+# Works with npm, pnpm and yarn (uses the pnpm version pinned in packageManager
+# when present), builds into dist/ or build/, runs the check/test scripts when
+# they exist, and runs .forgejo/deploy-extra.sh from the repository if present.
 
 on:
   push:
@@ -24,24 +28,55 @@ jobs:
 
       - name: Install dependencies
         run: |
-          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
-            npm ci
-          elif [ -f package.json ]; then
-            npm install --no-audit --no-fund
-          else
+          if [ ! -f package.json ]; then
             echo "No package.json yet; skipping dependency install."
+            exit 0
+          fi
+          if [ -f pnpm-lock.yaml ]; then
+            pm="$(node -p "require('./package.json').packageManager || ''")"
+            case "$pm" in
+              pnpm@*) npm install -g "pnpm@${pm#pnpm@}" ;;
+              *) npm install -g pnpm@12 ;;
+            esac
+            pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then
+            npm install -g yarn
+            yarn install --frozen-lockfile
+          elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Check and test
+        run: |
+          if [ ! -f package.json ]; then
+            echo "No package.json yet; skipping check and test."
+            exit 0
+          fi
+          if [ -f pnpm-lock.yaml ]; then run=pnpm; elif [ -f yarn.lock ]; then run=yarn; else run=npm; fi
+          if node -e "process.exit(require('./package.json').scripts?.check ? 0 : 1)"; then
+            "$run" run check
+          fi
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+            "$run" run test
           fi
 
       - name: Build
         run: |
-          if [ -f package.json ]; then
-            npm run build
-          else
+          if [ ! -f package.json ]; then
             echo "No package.json yet; skipping build."
+            exit 0
           fi
+          if [ -f pnpm-lock.yaml ]; then run=pnpm; elif [ -f yarn.lock ]; then run=yarn; else run=npm; fi
+          "$run" run build
+
+      - name: Run repository deploy hook
+        if: hashFiles('.forgejo/deploy-extra.sh') != ''
+        run: sh .forgejo/deploy-extra.sh
 
       - name: Deploy to Cloudflare Pages
-        if: hashFiles('dist/**') != ''
+        if: hashFiles('dist/**', 'build/**') != ''
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -52,5 +87,7 @@ jobs:
           else
             branch="${FORGEJO_REF_NAME}"
           fi
+          if [ -d dist ]; then out=dist; else out=build; fi
           npx --yes wrangler@latest pages project create "$project" --production-branch main || true
-          npx --yes wrangler@latest pages deploy dist --project-name "$project" --branch "$branch"
+          npx --yes wrangler@latest pages deploy "$out" --project-name "$project" --branch "$branch" \
+            --commit-hash "${FORGEJO_SHA}" --commit-message "$(git log -1 --pretty=%s)"
