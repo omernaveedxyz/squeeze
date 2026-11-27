@@ -2,7 +2,9 @@ name: deploy
 
 # Cloudflare Pages: every branch and pull request gets a preview URL
 # (<branch>.<project>.pages.dev); pushes to main update the production URL.
-# Keep Cloudflare Access enabled on the preview domain so previews stay private.
+# The pull_request run also posts a comment with the preview URL, updated in
+# place on every push; the push run only refreshes the branch preview. Keep
+# Cloudflare Access enabled on the preview domain so previews stay private.
 #
 # Works with npm, pnpm and yarn (uses the pnpm version pinned in packageManager
 # when present), builds into dist/ or build/, runs the check/test scripts when
@@ -80,8 +82,11 @@ jobs:
 
       - name: Deploy to Cloudflare Pages
         if: hashFiles('dist/**', 'build/**') != ''
+        env:
+          WRANGLER_OUTPUT_FILE_PATH: /tmp/wrangler-pages.ndjson
         run: |
-          project="$(printf '%s' "${FORGEJO_REPOSITORY##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
+          rm -f "$WRANGLER_OUTPUT_FILE_PATH"
+          project="$(printf '%s' "${repo##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
           if [ "${FORGEJO_EVENT_NAME}" = "pull_request" ]; then
             branch="${FORGEJO_HEAD_REF}"
           else
@@ -91,3 +96,112 @@ jobs:
           npx --yes wrangler@latest pages project create "$project" --production-branch main || true
           npx --yes wrangler@latest pages deploy "$out" --project-name "$project" --branch "$branch" \
             --commit-hash "${FORGEJO_SHA}" --commit-message "$(git log -1 --pretty=%s)"
+
+      - name: Comment the preview URL on the pull request
+        if: forgejo.event_name == 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WRANGLER_OUTPUT_FILE_PATH: /tmp/wrangler-pages.ndjson
+        run: |
+          set -u
+          output="${WRANGLER_OUTPUT_FILE_PATH:-/tmp/wrangler-pages.ndjson}"
+          [ -s "$output" ] || exit 0
+          command -v jq >/dev/null 2>&1 || { echo "jq is not installed; skipping the preview comment."; exit 0; }
+          [ -n "${GITHUB_TOKEN:-}" ] || { echo "No Actions token; skipping the preview comment."; exit 0; }
+
+          branch="${FORGEJO_HEAD_REF:-${GITHUB_HEAD_REF:-}}"
+          repo="${FORGEJO_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+          [ -n "$branch" ] && [ -n "$repo" ] || exit 0
+          [ "$branch" = "main" ] && exit 0
+
+          url=$(jq -r 'select(.type == "pages-deploy") | .url // empty' "$output" | tail -1)
+          [ -n "$url" ] || url=$(jq -r 'select(.type == "pages-deploy-detailed") | .url // empty' "$output" | tail -1)
+          alias=$(jq -r 'select(.type == "pages-deploy-detailed") | .alias // empty' "$output" | tail -1)
+          [ -n "$url" ] || exit 0
+
+          project="$(printf '%s' "${repo##*/}" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
+          if [ -z "$alias" ]; then
+            slug="$(printf '%s' "$branch" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-' '-')"
+            alias="https://${slug}.${project}.pages.dev"
+          fi
+
+          api="${FORGEJO_API_URL:-${GITHUB_API_URL:-}}"
+          if [ -z "$api" ]; then
+            server="${FORGEJO_SERVER_URL:-${GITHUB_SERVER_URL:-}}"
+            [ -n "$server" ] || exit 0
+            api="$server"
+          fi
+          api="${api%/}"
+          case "$api" in
+            */api/v1) ;;
+            *) api="$api/api/v1" ;;
+          esac
+
+          event="${FORGEJO_EVENT_PATH:-${GITHUB_EVENT_PATH:-}}"
+          pr=""
+          if [ -n "$event" ] && [ -f "$event" ]; then
+            pr=$(jq -r '.pull_request.number // .issue.number // empty' "$event" 2>/dev/null || true)
+          fi
+          if [ -z "$pr" ]; then
+            pr=$(curl -fsS -H "Authorization: token ${GITHUB_TOKEN}" \
+              "${api}/repos/${repo}/pulls?state=open&limit=50" 2>/dev/null |
+              jq -r --arg branch "$branch" '.[] | select(.head.ref == $branch) | .number' 2>/dev/null |
+              head -1 || true)
+          fi
+          [ -n "$pr" ] || exit 0
+
+          sha="${FORGEJO_SHA:-${GITHUB_SHA:-}}"
+          short_sha="${sha:0:8}"
+          marker="<!-- forgejo-deploy-preview:pages -->"
+          body=$(cat <<EOF
+          $marker
+          ### Preview deployment
+
+          **\`${branch}\`** · \`${short_sha}\`
+
+          **Preview:** ${url}
+          **Branch alias:** ${alias}
+
+          _Updated automatically on every push._
+          EOF
+          )
+
+          me=$(curl -fsS -H "Authorization: token ${GITHUB_TOKEN}" "${api}/user" 2>/dev/null |
+            jq -r '.login // empty' 2>/dev/null || true)
+          comments="[]"
+          comment_id=""
+          for page in 1 2 3; do
+            comments=$(curl -fsS -H "Authorization: token ${GITHUB_TOKEN}" \
+              "${api}/repos/${repo}/issues/${pr}/comments?limit=50&page=${page}" 2>/dev/null || echo '[]')
+            comment_id=$(jq -r --arg marker "$marker" --arg me "$me" '
+              .[] | select((.body | contains($marker)) and ($me == "" or .user.login == $me)) | .id
+            ' <<<"$comments" 2>/dev/null | head -1 || true)
+            [ -n "$comment_id" ] && break
+            [ "$(jq 'length' <<<"$comments" 2>/dev/null || echo 0)" -lt 50 ] && break
+          done
+
+          payload=$(jq -cn --arg body "$body" '{body: $body}')
+          post_comment() {
+            curl -fsS -o /dev/null -X POST \
+              -H "Authorization: token ${GITHUB_TOKEN}" \
+              -H 'Content-Type: application/json' \
+              -d "$payload" \
+              "${api}/repos/${repo}/issues/${pr}/comments"
+          }
+          if [ -n "$comment_id" ]; then
+            if curl -fsS -o /dev/null -X PATCH \
+                -H "Authorization: token ${GITHUB_TOKEN}" \
+                -H 'Content-Type: application/json' \
+                -d "$payload" \
+                "${api}/repos/${repo}/issues/comments/${comment_id}"; then
+              echo "Updated preview comment ${comment_id} on #${pr}"
+            else
+              echo "warning: could not update preview comment ${comment_id} on #${pr}"
+            fi
+          else
+            if post_comment; then
+              echo "Posted preview comment on #${pr}"
+            else
+              echo "warning: could not comment the preview URL on #${pr}"
+            fi
+          fi
