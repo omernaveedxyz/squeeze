@@ -1,19 +1,25 @@
 name: renovate
 
-# Renovate keeps this repository's dependencies up to date. It opens one pull
-# request per outdated package in package.json (with the regenerated lockfile
-# and release notes) as "Renovate Bot [bot]". Each update PR is reviewed by
-# Scribe [bot]; the human owner merges.
+# Renovate keeps this repository's dependencies up to date: one pull request per
+# outdated package in package.json (lockfile and release notes included) as
+# "Renovate Bot [bot]". Each update PR is reviewed by Scribe [bot]; the human
+# owner merges.
 #
-# The reconcile timer seeds this file (and renovate.json) the first time a
-# repository has a package.json. After that both files belong to the
-# repository: edit the cron below to change how often this project is
-# scanned, and edit renovate.json to change update rules (grouping, ignores,
-# labels, ...).
+# The reconcile timer keeps this workflow in sync in every repository that has a
+# package.json, so do not edit it here. The per-project cadence and rules live
+# in renovate.json (for example "schedule": ["before 5am on monday"]).
+#
+# It runs daily so renovate.json can pick any cadence up to daily, it runs when
+# main moves so out-of-date update PRs are rebased automatically, and it runs
+# when someone ticks Renovate's rebase checkbox in a pull request body.
 
 on:
   schedule:
-    - cron: "0 5 * * 1" # Mondays, 05:00 UTC; edit to change the cadence
+    - cron: "0 4 * * *" # daily; renovate.json decides when updates are created
+  push:
+    branches: [main]
+  pull_request:
+    types: [edited]
   workflow_dispatch:
 
 # Never let two Renovate runs race each other on the renovate/* branches.
@@ -23,6 +29,8 @@ concurrency:
 
 jobs:
   renovate:
+    # Pull request edits only matter when the rebase checkbox was ticked.
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.body, '- [x] <!-- rebase-check -->')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -49,4 +57,7 @@ jobs:
           # reconcile-owned deploy.yml and ai-review.yml workflows.
           RENOVATE_ENABLED_MANAGERS: npm
           RENOVATE_OSV_VULNERABILITY_ALERTS: "true"
+          # Rebase update PRs whenever main moves ahead of them; renovate.json
+          # can override this per repository.
+          RENOVATE_REBASE_WHEN: behind-base-branch
           LOG_LEVEL: info
