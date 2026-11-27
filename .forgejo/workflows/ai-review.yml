@@ -1,0 +1,365 @@
+name: ai-review
+
+# Scribe [bot] reviews pull requests: a summary plus inline comments on the
+# changed lines. Reviews are advisory (the COMMENT event): the bot never
+# approves, requests changes, or merges. A human owner always merges.
+#
+# This file is the canonical template. The reconcile timer on the Forgejo host
+# copies it into every repository of the organization as
+# .forgejo/workflows/ai-review.yml, and the ansible playbook seeds it into the
+# template repositories. Edit it here, never in the generated repositories.
+#
+# The job needs two organization-level Actions secrets:
+#   AI_LLM_API_KEY  OpenCode Go API token used by the model
+#   AI_REVIEW_TOKEN Forgejo token of the scribe bot account
+# Without them the job logs a warning and exits successfully.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FORGEJO_API_URL: ${{ github.server_url }}/api/v1
+      AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
+      AI_REVIEW_MODEL: opencode-go/glm-5.3
+      OPENCODE_VERSION: "2.4.2"
+      OPENCODE_API_KEY: ${{ secrets.AI_LLM_API_KEY }}
+      AI_REVIEW_TOKEN: ${{ secrets.AI_REVIEW_TOKEN }}
+    steps:
+      - name: Install OpenCode
+        run: |
+          set -euo pipefail
+          dest="$HOME/.cache/ai-review-opencode"
+          if [ -x "$dest/bin/opencode" ]; then
+            echo "OpenCode v${OPENCODE_VERSION} is already installed"
+            exit 0
+          fi
+          base="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}"
+          archive="opencode-linux-x64.tar.gz"
+          mkdir -p "$dest" /tmp/opencode-extract
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS" -o /tmp/opencode-SHA256SUMS
+          (cd /tmp && grep " $archive\$" opencode-SHA256SUMS | sha256sum -c -)
+          tar -xzf "/tmp/$archive" -C /tmp/opencode-extract
+          bin="$(find /tmp/opencode-extract -type f -name opencode -print -quit)"
+          [ -n "$bin" ] || bin="$(find /tmp/opencode-extract -type f -perm -u+x -print -quit)"
+          test -n "$bin"
+          mkdir -p "$dest/bin"
+          install -m 0755 "$bin" "$dest/bin/opencode"
+          "$dest/bin/opencode" --version
+
+      - name: Review the pull request
+        run: |
+          set -u
+          cat > /tmp/ai-review.js <<'NODE'
+          'use strict';
+
+          const { spawnSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const path = require('node:path');
+
+          const MODEL = process.env.AI_REVIEW_MODEL || 'opencode-go/glm-5.3';
+          const TOKEN = process.env.AI_REVIEW_TOKEN || '';
+          const LLM_KEY = process.env.OPENCODE_API_KEY || '';
+          const REPO = process.env.FORGEJO_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
+          const SHA = process.env.FORGEJO_SHA || process.env.GITHUB_SHA || '';
+          const MAX_DIFF_CHARS = 120000;
+          const MAX_COMMENTS = 12;
+
+          const info = (m) => console.log(`[ai-review] ${m}`);
+          const warn = (m) => console.error(`[ai-review] warning: ${m}`);
+          const fail = (m) => { console.error(`[ai-review] error: ${m}`); process.exit(1); };
+
+          let apiBase = '';
+          for (const candidate of [process.env.FORGEJO_API_URL, process.env.GITHUB_API_URL]) {
+            if (candidate && /^https?:\/\//.test(candidate)) { apiBase = candidate; break; }
+          }
+          if (!apiBase) {
+            const server = process.env.FORGEJO_SERVER_URL || process.env.GITHUB_SERVER_URL || process.env.GITEA_SERVER_URL;
+            if (server && /^https?:\/\//.test(server)) apiBase = server;
+          }
+          apiBase = apiBase.replace(/\/+$/, '').replace(/([^:])\/{2,}/g, '$1/');
+          if (apiBase && !/\/api\/v1$/.test(apiBase)) apiBase += '/api/v1';
+
+          if (!apiBase) fail('cannot determine the Forgejo API URL');
+          if (!REPO) fail('cannot determine the repository (GITHUB_REPOSITORY is empty)');
+          if (!TOKEN) { warn('AI_REVIEW_TOKEN is empty; skipping the review'); process.exit(0); }
+          if (!LLM_KEY) { warn('AI_LLM_API_KEY is empty; skipping the review'); process.exit(0); }
+          info(`reviewing ${REPO} via ${apiBase} with ${MODEL}`);
+
+          async function api(route, { method = 'GET', body, raw = false } = {}) {
+            const headers = { Authorization: `token ${TOKEN}` };
+            if (body !== undefined) headers['Content-Type'] = 'application/json';
+            const res = await fetch(`${apiBase}${route}`, {
+              method,
+              headers,
+              body: body === undefined ? undefined : JSON.stringify(body),
+            });
+            if (!res.ok) {
+              const text = await res.text().catch(() => '');
+              const err = new Error(`${method} ${route} -> HTTP ${res.status} ${text.slice(0, 400)}`);
+              err.status = res.status;
+              throw err;
+            }
+            return raw ? res.text() : res.json();
+          }
+
+          async function resolvePullNumber() {
+            const fromEnv = Number(process.env.AI_REVIEW_PR_NUMBER || 0);
+            if (fromEnv) return fromEnv;
+            const ref = process.env.GITHUB_REF || process.env.FORGEJO_REF || '';
+            const m = ref.match(/^refs\/pull\/(\d+)\//);
+            if (m) return Number(m[1]);
+            const open = await api(`/repos/${REPO}/pulls?state=open&limit=50`);
+            const hit = (Array.isArray(open) ? open : []).find((p) => p.head && p.head.sha === SHA);
+            if (hit) return hit.number;
+            fail('could not determine the pull request number');
+          }
+
+          const HEADER_PREFIXES = [
+            'index ', 'new file mode ', 'deleted file mode ', 'similarity index ',
+            'rename from ', 'rename to ', 'old mode ', 'new mode ',
+          ];
+          const SKIP_FILE = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.DS_Store)$|(^|\/)(dist|build|node_modules|vendor)\/|\.min\.(js|css)$/;
+
+          function annotateDiff(text) {
+            const files = [];
+            let cur = null;
+            let inHunks = false;
+            let newLine = 0;
+            for (const raw of text.split('\n')) {
+              if (raw.startsWith('diff --git ')) { cur = null; inHunks = false; continue; }
+              if (!inHunks) {
+                if (raw.startsWith('+++ ')) {
+                  const p = raw.slice(4).trim();
+                  const name = p === '/dev/null' ? null : p.replace(/^b\//, '');
+                  cur = name ? { path: name, lines: [], anchors: new Set() } : null;
+                  if (cur) files.push(cur);
+                  continue;
+                }
+                if (raw.startsWith('--- ') || HEADER_PREFIXES.some((h) => raw.startsWith(h))) continue;
+                if (raw.startsWith('Binary files ')) { if (cur) cur.lines.push('[binary file, not shown]'); continue; }
+                if (raw.startsWith('\\')) continue;
+                // fall through to hunk handling below for "@@" lines
+              }
+              if (raw.startsWith('@@')) {
+                inHunks = true;
+                const m = raw.match(/\+(\d+)/);
+                newLine = m ? Number(m[1]) : 0;
+                cur && cur.lines.push(`@@ ${raw.slice(2).trim()} @@`);
+                continue;
+              }
+              if (!cur) continue;
+              if (raw.startsWith('\\')) continue;
+              if (raw.startsWith('+')) {
+                cur.lines.push(`+${String(newLine).padStart(5)} | ${raw.slice(1)}`);
+                cur.anchors.add(newLine);
+                newLine++;
+                continue;
+              }
+              if (raw.startsWith('-')) {
+                cur.lines.push(`-      | ${raw.slice(1)}`);
+                continue;
+              }
+              if (raw.length > 0) {
+                cur.lines.push(` ${String(newLine).padStart(5)} | ${raw.slice(1)}`);
+                cur.anchors.add(newLine);
+                newLine++;
+              }
+            }
+            return files.filter((f) => f.lines.length > 0);
+          }
+
+          function extractModelText(stdout) {
+            let text = '';
+            for (const line of stdout.split('\n')) {
+              if (!line.trim()) continue;
+              let ev;
+              try { ev = JSON.parse(line); } catch { continue; }
+              if (ev && ev.type === 'text' && ev.part && ev.part.type === 'text' && typeof ev.part.text === 'string') {
+                text = ev.part.text;
+              }
+            }
+            return text;
+          }
+
+          function extractJson(text) {
+            const candidates = [];
+            const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+            if (fenced) candidates.push(fenced[1]);
+            const start = text.indexOf('{');
+            const end = text.lastIndexOf('}');
+            if (start !== -1 && end > start) candidates.push(text.slice(start, end + 1));
+            candidates.push(text);
+            for (const candidate of candidates) {
+              try { return JSON.parse(candidate); } catch { /* keep trying */ }
+            }
+            return null;
+          }
+
+          function buildPrompt(pr, agentsMd, diffText) {
+            const stats = `${pr.changed_files || 0} file(s), +${pr.additions || 0} -${pr.deletions || 0}`;
+            return [
+              'You are Scribe, an experienced senior software engineer reviewing a pull request',
+              'in a private homelab project. You do not need any tools: the pull request and its',
+              'diff are included below.',
+              '',
+              'How to review:',
+              '- Focus on correctness, security, reliability, data loss, resource leaks, error handling,',
+              '  API misuse, concurrency, and maintainability. Ignore purely stylistic or formatting nits.',
+              '- Be specific and actionable. Explain why something is a problem. Do not restate the diff',
+              '  and do not praise. Only raise real issues; a clean change should get few or no comments.',
+              '- Respect the repository conventions in AGENTS.md when judging the changes.',
+              '- Inline comments must reference a line that appears in the annotated diff, using the',
+              '  new-file line number printed on the left of the line.',
+              `- Return at most ${MAX_COMMENTS} inline comments, most important first.`,
+              '',
+              'Respond with ONLY a single JSON object (no markdown fences, no prose around it):',
+              '{"summary":"short markdown overview of the change and your verdict",',
+              ' "comments":[{"path":"file/path.ts","line":123,"body":"markdown comment","severity":"info|warning|error"}]}',
+              '',
+              '--- Pull request ---',
+              `Title: ${pr.title || '(no title)'}`,
+              `Author: ${(pr.user && pr.user.login) || 'unknown'}`,
+              `Base: ${pr.base && pr.base.ref} <- head: ${pr.head && pr.head.ref}`,
+              `Stats: ${stats}`,
+              '',
+              pr.body ? `Description:\n${String(pr.body).slice(0, 6000)}` : 'Description: (none)',
+              '',
+              '--- Repository conventions (AGENTS.md) ---',
+              agentsMd || '(none)',
+              '',
+              '--- Annotated diff (new-file line numbers on the left) ---',
+              diffText,
+            ].join('\n');
+          }
+
+          (async () => {
+            const prNumber = await resolvePullNumber();
+            const pr = await api(`/repos/${REPO}/pulls/${prNumber}`);
+            if (pr.draft) { info(`pull request #${prNumber} is a draft; not reviewing`); return; }
+            const headSha = pr.head && pr.head.sha ? pr.head.sha : SHA;
+            if (!headSha) { warn('could not determine the head commit; skipping'); return; }
+
+            const marker = `<!-- ai-review:head=${headSha} -->`;
+            let reviews = [];
+            try {
+              reviews = await api(`/repos/${REPO}/pulls/${prNumber}/reviews?limit=50`);
+            } catch (e) {
+              warn(`could not list existing reviews: ${e.message}`);
+            }
+            if ((Array.isArray(reviews) ? reviews : []).some((r) => typeof r.body === 'string' && r.body.includes(marker))) {
+              info(`pull request #${prNumber} at ${headSha.slice(0, 12)} was already reviewed; nothing to do`);
+              return;
+            }
+
+            const diff = await api(`/repos/${REPO}/pulls/${prNumber}.diff`, { raw: true });
+            if (!diff || !diff.trim()) { info('the diff is empty; nothing to review'); return; }
+
+            let agentsMd = '';
+            try {
+              const file = await api(`/repos/${REPO}/contents/AGENTS.md?ref=${encodeURIComponent(pr.base.ref)}`);
+              if (file && file.content) agentsMd = Buffer.from(file.content, 'base64').toString('utf8');
+            } catch (e) {
+              if (e.status !== 404) warn(`could not read AGENTS.md: ${e.message}`);
+            }
+            if (agentsMd.length > 12000) agentsMd = agentsMd.slice(0, 12000) + '\n[truncated]';
+
+            const files = annotateDiff(diff);
+            const included = [];
+            const skippedForSize = [];
+            let used = 0;
+            const anchorsByPath = new Map();
+            for (const f of files) {
+              if (SKIP_FILE.test(f.path)) { skippedForSize.push(f.path); continue; }
+              const block = `\n### ${f.path}\n${f.lines.join('\n')}\n`;
+              if (used + block.length > MAX_DIFF_CHARS) { skippedForSize.push(f.path); continue; }
+              included.push(block);
+              used += block.length;
+              anchorsByPath.set(f.path, f.anchors);
+            }
+            const notes = [];
+            if (skippedForSize.length) {
+              notes.push(`[diff trimmed: ${skippedForSize.length} file(s) omitted for size or noise: ${skippedForSize.slice(0, 10).join(', ')}]`);
+            }
+            const diffText = included.join('') + (notes.length ? `\n${notes.join('\n')}\n` : '');
+            if (!included.length) { info('no reviewable files in the diff; skipping'); return; }
+
+            const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-review-')), 'prompt.md');
+            fs.writeFileSync(promptPath, buildPrompt(pr, agentsMd, diffText), 'utf8');
+
+            info(`asking ${MODEL} to review ${files.length} file(s) (${used} chars of diff)`);
+            const started = Date.now();
+            const run = spawnSync('opencode', [
+              'run', '--standalone', '--format', 'json', '-m', MODEL,
+              '--file', promptPath,
+              'Review the attached pull request and reply with the requested JSON only.',
+            ], { encoding: 'utf8', timeout: 300000, maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
+            const elapsed = Math.round((Date.now() - started) / 1000);
+            if (run.error || run.status !== 0) {
+              warn(`the model call failed after ${elapsed}s (${(run.error && run.error.message) || `exit ${run.status}`})`);
+              if (run.stderr) console.error(run.stderr.split('\n').slice(-8).join('\n'));
+              return;
+            }
+            info(`model call finished in ${elapsed}s`);
+
+            const answer = extractModelText(run.stdout || '');
+            const parsed = extractJson(answer);
+            if (!parsed || typeof parsed !== 'object') {
+              warn('the model did not return parseable JSON; skipping the review');
+              console.error(`[ai-review] model output: ${String(answer).slice(0, 800)}`);
+              return;
+            }
+
+            const summary = typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 4000) : '';
+            const inline = [];
+            let dropped = 0;
+            const rawComments = Array.isArray(parsed.comments) ? parsed.comments : [];
+            for (const c of rawComments) {
+              if (inline.length >= MAX_COMMENTS) break;
+              if (!c || typeof c.path !== 'string' || !Number.isFinite(Number(c.line)) || typeof c.body !== 'string') continue;
+              if (!c.body.trim()) continue;
+              const p = c.path.replace(/^\.?\//, '');
+              const anchors = anchorsByPath.get(p);
+              const line = Number(c.line);
+              if (!anchors || !anchors.has(line)) { dropped++; continue; }
+              const severity = ['info', 'warning', 'error'].includes(String(c.severity)) ? String(c.severity) : 'info';
+              inline.push({ path: p, new_position: line, body: `**${severity}** — ${c.body.trim()}` });
+            }
+            if (dropped) warn(`${dropped} inline comment(s) fell outside the diff and were folded away`);
+
+            const body = [
+              summary || '_(no summary returned)_',
+              '',
+              '---',
+              '_Automated advisory review by **Scribe [bot]**. It never approves or blocks; a human owner reviews and merges._',
+              '',
+              marker,
+            ].join('\n');
+
+            const payload = { body, event: 'COMMENT', commit_id: headSha, comments: inline };
+            try {
+              await api(`/repos/${REPO}/pulls/${prNumber}/reviews`, { method: 'POST', body: payload });
+            } catch (e) {
+              warn(`posting the review with inline comments failed (${e.message}); retrying summary-only`);
+              await api(`/repos/${REPO}/pulls/${prNumber}/reviews`, {
+                method: 'POST',
+                body: {
+                  body: `${body}\n\n_${inline.length + dropped} inline observation(s) could not be attached to the diff._`,
+                  event: 'COMMENT',
+                  commit_id: headSha,
+                },
+              });
+            }
+            info(`review posted for #${prNumber} at ${headSha.slice(0, 12)} (${inline.length} inline, ${dropped} dropped)`);
+          })().catch((e) => {
+            warn(`review failed: ${e.message}`);
+            process.exit(0);
+          });
+          NODE
+          PATH="$HOME/.cache/ai-review-opencode/bin:$PATH" node /tmp/ai-review.js
