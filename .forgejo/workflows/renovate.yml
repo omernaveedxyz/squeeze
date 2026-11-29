@@ -15,7 +15,12 @@ name: renovate
 #     dependency was updated on main), but new updates wait in the Dependency
 #     Dashboard instead of becoming branches or PRs.
 #
-# The next scheduled run creates PRs for anything still pending.
+# The Dependency Dashboard is enabled on every run, so the same issue stays open
+# and shows waiting updates as well as open PRs. Pin it in each repository. A
+# repository can only opt out by setting both dependencyDashboard and
+# dependencyDashboardApproval to false in renovate.json; opting out also makes
+# push runs raise new PRs immediately. The next scheduled run creates PRs for
+# anything still pending.
 
 on:
   schedule:
@@ -65,6 +70,12 @@ jobs:
           # Rebase update PRs whenever main moves ahead of them; renovate.json
           # can override this per repository.
           RENOVATE_REBASE_WHEN: behind-base-branch
+          # Keep the Dependency Dashboard open between runs. Push runs park
+          # waiting updates there; the scheduled run creates their PRs. Opting
+          # out needs both dependencyDashboard: false and
+          # dependencyDashboardApproval: false in renovate.json, which also
+          # makes push runs create new PRs immediately.
+          RENOVATE_DEPENDENCY_DASHBOARD: "true"
           # Push runs never raise new PRs: approval mode parks new updates in
           # the Dependency Dashboard (and blocks their branches). Existing PRs
           # are still updated or closed.
