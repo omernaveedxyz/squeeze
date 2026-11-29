@@ -1,8 +1,10 @@
 name: ai-review
 
-# Scribe [bot] reviews pull requests: a summary plus inline comments on the
+# Bugsy [bot] reviews pull requests: a summary plus inline comments on the
 # changed lines. Reviews are advisory (the COMMENT event): the bot never
-# approves, requests changes, or merges. A human owner always merges.
+# approves, requests changes, or merges. A human owner always merges. After
+# posting, it applies a label: `bugsy:approved` when it found no inline issues,
+# otherwise `bugsy:changes-requested` (Red picks that up and addresses it).
 #
 # This file is the canonical template. The reconcile timer on the Forgejo host
 # copies it into every repository of the organization as
@@ -11,7 +13,7 @@ name: ai-review
 #
 # The job needs two organization-level Actions secrets:
 #   AI_LLM_API_KEY  OpenCode Go API token used by the model
-#   AI_REVIEW_TOKEN Forgejo token of the scribe bot account
+#   AI_REVIEW_TOKEN Forgejo token of the Bugsy bot account
 # Without them the job logs a warning and exits successfully.
 
 on:
@@ -128,7 +130,9 @@ jobs:
               err.status = res.status;
               throw err;
             }
-            return raw ? res.text() : res.json();
+            if (raw) return res.text();
+            if (res.status === 204) return null;
+            return res.json();
           }
 
           async function resolvePullNumber() {
@@ -227,7 +231,7 @@ jobs:
           function buildPrompt(pr, agentsMd, diffText) {
             const stats = `${pr.changed_files || 0} file(s), +${pr.additions || 0} -${pr.deletions || 0}`;
             return [
-              'You are Scribe, an experienced senior software engineer reviewing a pull request',
+              'You are Bugsy, an experienced senior software engineer reviewing a pull request',
               'in a private homelab project. You do not need any tools: the pull request and its',
               'diff are included below.',
               '',
@@ -366,7 +370,7 @@ jobs:
               summary || '_(no summary returned)_',
               '',
               '---',
-              '_Automated advisory review by **Scribe [bot]**. It never approves or blocks; a human owner reviews and merges._',
+              '_Automated advisory review by **Bugsy [bot]**. It never approves or blocks; a human owner reviews and merges._',
               '',
               marker,
             ].join('\n');
@@ -385,6 +389,30 @@ jobs:
                   commit_id: headSha,
                 },
               });
+            }
+            const hasFindings = inline.length > 0 || dropped > 0;
+            const verdict = hasFindings ? 'bugsy:changes-requested' : 'bugsy:approved';
+            const opposite = hasFindings ? 'bugsy:approved' : 'bugsy:changes-requested';
+            try {
+              await api(`/repos/${REPO}/issues/${prNumber}/labels`, {
+                method: 'POST',
+                body: { labels: [verdict] },
+              });
+              info(`applied label ${verdict}`);
+            } catch (e) {
+              warn(`could not apply the ${verdict} label: ${e.message}`);
+            }
+            try {
+              await api(`/repos/${REPO}/issues/${prNumber}/labels/${encodeURIComponent(opposite)}`, { method: 'DELETE' });
+            } catch (e) {
+              if (e.status !== 404) warn(`could not remove the ${opposite} label: ${e.message}`);
+            }
+            if (hasFindings) {
+              try {
+                await api(`/repos/${REPO}/issues/${prNumber}/labels/ready-for-review`, { method: 'DELETE' });
+              } catch (e) {
+                if (e.status !== 404) warn(`could not remove the ready-for-review label: ${e.message}`);
+              }
             }
             info(`review posted for #${prNumber} at ${headSha.slice(0, 12)} (${inline.length} inline, ${dropped} dropped)`);
           })().catch((e) => {
