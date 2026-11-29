@@ -3,13 +3,23 @@ name: ai-review
 # Bugsy [bot] reviews pull requests: a summary plus inline comments on the
 # changed lines. Reviews are advisory (the COMMENT event): the bot never
 # approves, requests changes, or merges. A human owner always merges. After
-# posting, it applies a label: `bugsy:approved` when it found no inline issues,
-# otherwise `bugsy:changes-requested` (Red picks that up and addresses it).
+# posting, it applies a label: `bugsy:approved` when it found no blocking
+# (warning/error) issues, otherwise `bugsy:changes-requested` (Red picks that
+# up and addresses it). Re-reviews are incremental and converge: earlier
+# findings are re-checked instead of repeated, and after three rounds with
+# blocking findings the bot stops requesting changes and applies `needs-human`
+# so a human takes over.
 #
 # This file is the canonical template. The reconcile timer on the Forgejo host
 # copies it into every repository of the organization as
 # .forgejo/workflows/ai-review.yml, and the ansible playbook seeds it into the
 # template repositories. Edit it here, never in the generated repositories.
+#
+# The model call is retried up to three times, because the CLI sometimes gives
+# up mid-stream on a long generation (exit 1 after a few minutes) or ends with
+# unusable output. If every attempt fails, the job posts a comment, applies the
+# `needs-human` label and fails the run instead of exiting silently; it can be
+# re-run with workflow_dispatch.
 #
 # The job needs two organization-level Actions secrets:
 #   AI_LLM_API_KEY  OpenCode Go API token used by the model
@@ -19,14 +29,29 @@ name: ai-review
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  # Manual re-run for a review that failed (the failure path labels the pull
+  # request `needs-human`). The number is required so the run joins the pull
+  # request's concurrency group instead of racing its automatic runs.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        required: true
+
+# One run per pull request: retries stretch a run to several minutes, and
+# consecutive pushes would otherwise race on the round count and the labels.
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       FORGEJO_API_URL: ${{ github.server_url }}/api/v1
       AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
+      AI_REVIEW_DISPATCH_PR: ${{ github.event.inputs.pr_number }}
       AI_REVIEW_MODEL: opencode-go/glm-5.3
       OPENCODE_VERSION: "2.4.2"
       OPENCODE_API_KEY: ${{ secrets.AI_LLM_API_KEY }}
@@ -72,6 +97,18 @@ jobs:
           const SHA = process.env.FORGEJO_SHA || process.env.GITHUB_SHA || '';
           const MAX_DIFF_CHARS = 120000;
           const MAX_COMMENTS = 12;
+          // The CLI can give up mid-stream on a long generation (exit 1 after a
+          // few minutes). Retry those transient failures, including an exit 0
+          // with unusable output. The per-attempt cap scales with the diff
+          // (300-420s): a large review gets more time, while three attempts
+          // plus backoff still fit the job budget.
+          const ATTEMPTS = 3;
+          const ATTEMPT_TIMEOUT_MS = 300000;
+          const ATTEMPT_TIMEOUT_MAX_MS = 420000;
+          const RETRY_DELAYS_MS = [15000, 30000];
+          // Red iterates on at most three blocking rounds; an approving review
+          // ends the cycle, and once the budget is spent a human takes over.
+          const MAX_REVIEW_ROUNDS = 3;
 
           const info = (m) => console.log(`[ai-review] ${m}`);
           const warn = (m) => console.error(`[ai-review] warning: ${m}`);
@@ -136,15 +173,22 @@ jobs:
           }
 
           async function resolvePullNumber() {
-            const fromEnv = Number(process.env.AI_REVIEW_PR_NUMBER || 0);
+            const fromEnv = Number(process.env.AI_REVIEW_PR_NUMBER || process.env.AI_REVIEW_DISPATCH_PR || 0);
             if (fromEnv) return fromEnv;
             const ref = process.env.GITHUB_REF || process.env.FORGEJO_REF || '';
             const m = ref.match(/^refs\/pull\/(\d+)\//);
             if (m) return Number(m[1]);
             const open = await api(`/repos/${REPO}/pulls?state=open&limit=50`);
-            const hit = (Array.isArray(open) ? open : []).find((p) => p.head && p.head.sha === SHA);
+            const list = Array.isArray(open) ? open : [];
+            const hit = list.find((p) => p.head && p.head.sha === SHA);
             if (hit) return hit.number;
-            fail('could not determine the pull request number');
+            // A manual dispatch resolves through the branch it ran on.
+            const refName = process.env.GITHUB_REF_NAME || process.env.FORGEJO_REF_NAME || '';
+            if (refName) {
+              const byRef = list.filter((p) => p.head && p.head.ref === refName);
+              if (byRef.length === 1) return byRef[0].number;
+            }
+            fail('could not determine the pull request number (set pr_number when dispatching from another branch)');
           }
 
           const HEADER_PREFIXES = [
@@ -228,9 +272,29 @@ jobs:
             return null;
           }
 
-          function buildPrompt(pr, agentsMd, diffText) {
+          // Findings we could not attach inline are listed in the review body;
+          // keep them in the re-review input so they can converge too.
+          function parseUnattached(body) {
+            const findings = [];
+            for (const line of String(body || '').split('\n')) {
+              const match = line.match(/^- `(.+?)` \(\*\*(info|warning|error)\*\*\) — ([\s\S]*)$/);
+              if (!match) continue;
+              const pathMatch = match[1].match(/^(.*?)(?::(\d+))?$/);
+              findings.push({
+                path: pathMatch ? pathMatch[1] : match[1],
+                line: pathMatch && pathMatch[2] ? Number(pathMatch[2]) : null,
+                severity: match[2],
+                text: match[3].trim().slice(0, 800),
+              });
+            }
+            return findings;
+          }
+
+          function buildPrompt(pr, agentsMd, diffText, context) {
             const stats = `${pr.changed_files || 0} file(s), +${pr.additions || 0} -${pr.deletions || 0}`;
-            return [
+            const round = context && context.round ? context.round : 1;
+            const priorText = (context && context.priorText) || '';
+            const lines = [
               'You are Bugsy, an experienced senior software engineer reviewing a pull request',
               'in a private homelab project. You do not need any tools: the pull request and its',
               'diff are included below.',
@@ -244,6 +308,22 @@ jobs:
               '- Inline comments must reference a line that appears in the annotated diff, using the',
               '  new-file line number printed on the left of the line.',
               `- Return at most ${MAX_COMMENTS} inline comments, most important first.`,
+            ];
+            if (round > 1) {
+              lines.push(
+                '',
+                `This is review round ${round}. Earlier rounds already asked for changes, so this`,
+                're-review must converge:',
+                '- Check every earlier finding below against the current diff before raising anything.',
+                '- Do not repeat a finding that is fixed, no longer applies, or that this diff does not',
+                '  let you verify; only re-raise one whose defect is clearly still present.',
+                '- Raise a new finding only for a genuine defect (severity warning or error). Do not',
+                '  open new stylistic or preference threads in a re-review.',
+                '- If the earlier findings are addressed and no new blocking defect exists, return an',
+                '  empty comments list. That is the expected outcome for a re-review.',
+              );
+            }
+            lines.push(
               '',
               'Respond with ONLY a single JSON object (no markdown fences, no prose around it):',
               '{"summary":"short markdown overview of the change and your verdict",',
@@ -262,7 +342,77 @@ jobs:
               '',
               '--- Annotated diff (new-file line numbers on the left) ---',
               diffText,
+            );
+            if (priorText) {
+              lines.push('', '--- Earlier findings (oldest first) ---', priorText);
+            }
+            return lines.join('\n');
+          }
+
+          // Keep the loop state single-valued: exactly one verdict label, and no
+          // stale ready-for-review when the review is blocking or handing over.
+          async function deleteLabel(prNumber, label, attempts) {
+            for (let attempt = 1; attempt <= (attempts || 2); attempt++) {
+              try {
+                await api(`/repos/${REPO}/issues/${prNumber}/labels/${encodeURIComponent(label)}`, { method: 'DELETE' });
+                return true;
+              } catch (e) {
+                if (e.status === 404) return true;
+                if (attempt === (attempts || 2)) {
+                  warn(`could not remove the ${label} label: ${e.message}`);
+                  return false;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
+              }
+            }
+            return false;
+          }
+
+          async function setVerdictLabels(prNumber, verdict, dropReady) {
+            // Apply the new verdict first: a failed write then leaves the
+            // previous label in place (never a PR with no verdict at all).
+            let applied = false;
+            for (let attempt = 1; attempt <= 3 && !applied; attempt++) {
+              try {
+                await api(`/repos/${REPO}/issues/${prNumber}/labels`, {
+                  method: 'POST',
+                  body: { labels: [verdict] },
+                });
+                applied = true;
+                info(`applied label ${verdict}`);
+              } catch (e) {
+                warn(`could not apply the ${verdict} label (attempt ${attempt}/3): ${e.message}`);
+                if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 5000 * attempt));
+              }
+            }
+            if (!applied) return false;
+            let clean = true;
+            for (const label of ['bugsy:changes-requested', 'bugsy:approved', 'needs-human']) {
+              if (label === verdict) continue;
+              if (!await deleteLabel(prNumber, label)) clean = false;
+            }
+            if (dropReady && !await deleteLabel(prNumber, 'ready-for-review')) clean = false;
+            return clean;
+          }
+
+          async function reportModelFailure(prNumber, attempts, elapsed, reason) {
+            const note = [
+              '**Bugsy [bot]** could not complete the automated review of this pull request:',
+              `every model attempt failed (${attempts} attempt(s), the last one after ${elapsed}s: ${reason}).`,
+              '',
+              'This is usually a transient model-provider failure. Re-run the `ai-review` workflow',
+              'on this pull request, or push a new commit to retry.',
             ].join('\n');
+            try {
+              await api(`/repos/${REPO}/issues/${prNumber}/comments`, {
+                method: 'POST',
+                body: { body: note },
+              });
+              info('posted the failed-review comment');
+            } catch (e) {
+              warn(`could not post the failed-review comment: ${e.message}`);
+            }
+            await setVerdictLabels(prNumber, 'needs-human', true);
           }
 
           (async () => {
@@ -271,8 +421,14 @@ jobs:
             stage = 'loading the pull request';
             const pr = await api(`/repos/${REPO}/pulls/${prNumber}`);
             if (pr.draft) { info(`pull request #${prNumber} is a draft; not reviewing`); return; }
-            const headSha = pr.head && pr.head.sha ? pr.head.sha : SHA;
-            if (!headSha) { warn('could not determine the head commit; skipping'); return; }
+            const headSha = pr.head && pr.head.sha ? pr.head.sha : '';
+            if (!headSha) { warn('could not determine the pull request head; skipping'); return; }
+
+            const severityOf = (item) => {
+              const raw = String(item.body || '').trim();
+              const match = raw.match(/^\*\*(info|warning|error)\*\*\s+[—-]\s+([\s\S]*)$/);
+              return { severity: match ? match[1] : 'info', text: (match ? match[2] : raw).trim() };
+            };
 
             const marker = `<!-- ai-review:head=${headSha} -->`;
             let reviews = [];
@@ -282,10 +438,85 @@ jobs:
             } catch (e) {
               warn(`could not list existing reviews: ${e.message}`);
             }
-            if ((Array.isArray(reviews) ? reviews : []).some((r) => typeof r.body === 'string' && r.body.includes(marker))) {
-              info(`pull request #${prNumber} at ${headSha.slice(0, 12)} was already reviewed; nothing to do`);
+            const posted = (Array.isArray(reviews) ? reviews : []).find((r) => typeof r.body === 'string' && r.body.includes(marker));
+            if (posted) {
+              // The head already has a review. Reconcile the labels: an earlier
+              // run may have posted the review but failed to finish the labels.
+              stage = 'reconciling the review labels';
+              let blockingPosted = false;
+              try {
+                const items = await api(`/repos/${REPO}/pulls/${prNumber}/reviews/${posted.id}/comments?limit=50`);
+                blockingPosted = (Array.isArray(items) ? items : []).some((item) => severityOf(item).severity !== 'info')
+                  || parseUnattached(posted.body).some((finding) => finding.severity !== 'info');
+              } catch (e) {
+                warn(`could not read the posted review: ${e.message}`);
+                info(`pull request #${prNumber} at ${headSha.slice(0, 12)} was already reviewed; nothing to do`);
+                return;
+              }
+              let currentLabels = [];
+              try {
+                currentLabels = await api(`/repos/${REPO}/issues/${prNumber}/labels?limit=50`) || [];
+              } catch (e) {
+                warn(`could not read the current labels: ${e.message}`);
+              }
+              const names = new Set((Array.isArray(currentLabels) ? currentLabels : []).map((label) => String(label.name || '')));
+              // Never downgrade an over-budget handoff back to changes-requested:
+              // a reopened event or a manual re-run on the same head must not
+              // re-arm the loop past the budget.
+              const expected = blockingPosted
+                ? (names.has('needs-human') ? 'needs-human' : 'bugsy:changes-requested')
+                : 'bugsy:approved';
+              const reconciled = await setVerdictLabels(prNumber, expected, blockingPosted);
+              info(`pull request #${prNumber} at ${headSha.slice(0, 12)} was already reviewed; labels ${reconciled ? 'reconciled' : 'could not be reconciled'}`);
+              if (!reconciled) process.exit(1);
               return;
             }
+
+            const priorReviews = (Array.isArray(reviews) ? reviews : [])
+              .filter((r) => typeof r.body === 'string' && r.body.includes('<!-- ai-review:head='))
+              .sort((a, b) => String(a.submitted_at || '').localeCompare(String(b.submitted_at || '')));
+            // The budget counts blocking rounds since the last approving review:
+            // an approval ends the cycle, and a later push starts a new one.
+            stage = 'reading the earlier review findings';
+            const cycle = [];
+            for (let i = priorReviews.length - 1; i >= 0 && cycle.length <= MAX_REVIEW_ROUNDS; i--) {
+              const prior = priorReviews[i];
+              let items = null;
+              try {
+                const fetched = await api(`/repos/${REPO}/pulls/${prNumber}/reviews/${prior.id}/comments?limit=50`);
+                items = Array.isArray(fetched) ? fetched : [];
+              } catch (e) {
+                warn(`could not read the comments of review ${prior.id}: ${e.message}`);
+              }
+              // An unreadable review is treated as blocking so the budget is
+              // never silently reset.
+              const bodyFindings = parseUnattached(prior.body);
+              const blocking = items === null
+                || items.some((item) => severityOf(item).severity !== 'info')
+                || bodyFindings.some((finding) => finding.severity !== 'info');
+              cycle.push({ prior, items: items || [], bodyFindings, blocking });
+              if (!blocking) break;
+            }
+            const blockingCycle = cycle.filter((entry) => entry.blocking).reverse();
+            const round = blockingCycle.length + 1;
+            const priorFindings = [];
+            blockingCycle.forEach((entry, index) => {
+              for (const item of entry.items) {
+                const { severity, text } = severityOf(item);
+                if (!text) continue;
+                priorFindings.push({
+                  round: index + 1,
+                  path: item.path || '?',
+                  line: item.line || item.original_line || null,
+                  severity,
+                  text: text.slice(0, 800),
+                });
+              }
+              for (const finding of entry.bodyFindings) {
+                priorFindings.push({ round: index + 1, ...finding });
+              }
+            });
+            if (round > 1) info(`re-review round ${round} with ${priorFindings.length} earlier finding(s) to check`);
 
             stage = 'downloading the pull request diff';
             const diff = await api(`/repos/${REPO}/pulls/${prNumber}.diff`, { raw: true });
@@ -321,59 +552,124 @@ jobs:
             const diffText = included.join('') + (notes.length ? `\n${notes.join('\n')}\n` : '');
             if (!included.length) { info('no reviewable files in the diff; skipping'); return; }
 
+            let priorText = priorFindings.slice(-30).map((f) =>
+              `- [round ${f.round}, ${f.severity}] ${f.path}${f.line ? `:${f.line}` : ''}: ${f.text}`
+            ).join('\n');
+            if (priorText.length > 8000) priorText = `${priorText.slice(0, 8000)}\n- [truncated]`;
+
             const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-review-')), 'prompt.md');
-            fs.writeFileSync(promptPath, buildPrompt(pr, agentsMd, diffText), 'utf8');
+            fs.writeFileSync(promptPath, buildPrompt(pr, agentsMd, diffText, { round, priorText }), 'utf8');
 
             info(`asking ${MODEL} to review ${files.length} file(s) (${used} chars of diff)`);
-            const started = Date.now();
             stage = 'calling the model';
-            const run = spawnSync('opencode', [
-              'run', '--standalone', '--format', 'json', '-m', MODEL,
-              '--file', promptPath,
-              'Review the attached pull request and reply with the requested JSON only.',
-            ], { encoding: 'utf8', timeout: 300000, maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
-            const elapsed = Math.round((Date.now() - started) / 1000);
-            if (run.error || run.status !== 0) {
-              warn(`the model call failed after ${elapsed}s (${(run.error && run.error.message) || `exit ${run.status}`})`);
-              if (run.stderr) console.error(run.stderr.split('\n').slice(-8).join('\n'));
-              return;
+            const attemptTimeoutMs = Math.min(ATTEMPT_TIMEOUT_MAX_MS, ATTEMPT_TIMEOUT_MS + Math.floor(used / 1000) * 1000);
+            let parsed = null;
+            let elapsed = 0;
+            let failure = 'no attempt';
+            for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+              const started = Date.now();
+              const run = spawnSync('opencode', [
+                'run', '--standalone', '--format', 'json', '-m', MODEL,
+                '--file', promptPath,
+                'Review the attached pull request and reply with the requested JSON only.',
+              ], { encoding: 'utf8', timeout: attemptTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
+              elapsed = Math.round((Date.now() - started) / 1000);
+              if (run.error || run.status !== 0) {
+                failure = (run.error && run.error.message) || `exit ${run.status}`;
+                warn(`model attempt ${attempt}/${ATTEMPTS} failed after ${elapsed}s (${failure})`);
+                if (run.stderr) console.error(run.stderr.split('\n').slice(-8).join('\n'));
+              } else {
+                const answer = extractModelText(run.stdout || '');
+                const candidate = extractJson(answer);
+                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+                    && typeof candidate.summary === 'string') {
+                  parsed = candidate;
+                  info(`model call finished in ${elapsed}s (attempt ${attempt}/${ATTEMPTS})`);
+                  break;
+                }
+                failure = 'the response was not usable JSON';
+                warn(`model attempt ${attempt}/${ATTEMPTS} returned no usable JSON after ${elapsed}s`);
+                console.error(`[ai-review] model output: ${String(answer).slice(0, 800)}`);
+              }
+              if (attempt < ATTEMPTS) {
+                const delayMs = RETRY_DELAYS_MS[attempt - 1] || RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
+                info(`retrying the model call in ${Math.round(delayMs / 1000)}s`);
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+              }
             }
-            info(`model call finished in ${elapsed}s`);
-
+            if (!parsed) {
+              stage = 'reporting the failed review';
+              await reportModelFailure(prNumber, ATTEMPTS, elapsed, failure);
+              process.exit(1);
+            }
             stage = 'parsing the model response';
-            const answer = extractModelText(run.stdout || '');
-            const parsed = extractJson(answer);
-            if (!parsed || typeof parsed !== 'object') {
-              warn('the model did not return parseable JSON; skipping the review');
-              console.error(`[ai-review] model output: ${String(answer).slice(0, 800)}`);
-              return;
-            }
 
             const summary = typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 4000) : '';
             const inline = [];
+            const unattached = [];
             let dropped = 0;
+            let overflow = 0;
+            let blocking = 0;
             const rawComments = Array.isArray(parsed.comments) ? parsed.comments : [];
             for (const c of rawComments) {
-              if (inline.length >= MAX_COMMENTS) break;
               if (!c || typeof c.path !== 'string' || !Number.isFinite(Number(c.line)) || typeof c.body !== 'string') continue;
               if (!c.body.trim()) continue;
+              const severity = ['info', 'warning', 'error'].includes(String(c.severity)) ? String(c.severity) : 'info';
               const p = c.path.replace(/^\.?\//, '');
               const anchors = anchorsByPath.get(p);
               const line = Number(c.line);
-              if (!anchors || !anchors.has(line)) { dropped++; continue; }
-              const severity = ['info', 'warning', 'error'].includes(String(c.severity)) ? String(c.severity) : 'info';
+              if (!anchors || !anchors.has(line)) {
+                dropped++;
+                unattached.push({ path: p, line, severity, text: c.body.trim().slice(0, 500) });
+                if (severity !== 'info') blocking++;
+                continue;
+              }
+              // Count every anchorable blocking finding, even beyond the cap,
+              // so the verdict never approves a change the model flagged.
+              if (severity !== 'info') blocking++;
+              if (inline.length >= MAX_COMMENTS) {
+                overflow++;
+                unattached.push({ path: p, line, severity, text: c.body.trim().slice(0, 500) });
+                continue;
+              }
               inline.push({ path: p, new_position: line, body: `**${severity}** — ${c.body.trim()}` });
             }
-            if (dropped) warn(`${dropped} inline comment(s) fell outside the diff and were folded away`);
+            if (dropped) warn(`${dropped} inline comment(s) fell outside the diff and were folded into the body`);
+            if (overflow) warn(`${overflow} finding(s) over the ${MAX_COMMENTS}-comment limit were folded into the body`);
 
-            const body = [
-              summary || '_(no summary returned)_',
-              '',
-              '---',
-              '_Automated advisory review by **Bugsy [bot]**. It never approves or blocks; a human owner reviews and merges._',
-              '',
-              marker,
-            ].join('\n');
+            const hasBlocking = blocking > 0;
+            const overBudget = round > MAX_REVIEW_ROUNDS;
+            const verdict = hasBlocking && !overBudget
+              ? 'bugsy:changes-requested'
+              : hasBlocking ? 'needs-human' : 'bugsy:approved';
+            const footer = hasBlocking && overBudget
+              ? `_Automated advisory review by **Bugsy [bot]** (round ${round}). It found blocking issues but the ${MAX_REVIEW_ROUNDS}-round review budget is spent, so it is handing this pull request to a human owner._`
+              : `_Automated advisory review by **Bugsy [bot]**, round ${round} of at most ${MAX_REVIEW_ROUNDS}. It never approves or blocks; a human owner reviews and merges._`;
+
+            const bodyLines = [summary || '_(no summary returned)_', ''];
+            if (unattached.length) {
+              bodyLines.push(
+                `<details><summary>${unattached.length} finding(s) that could not be attached inline</summary>`,
+                '',
+                ...unattached.slice(0, 20).map((f) =>
+                  `- \`${f.path}${f.line ? `:${f.line}` : ''}\` (**${f.severity}**) — ${f.text}`
+                ),
+                ...(unattached.length > 20 ? [`- ...and ${unattached.length - 20} more`] : []),
+                '',
+                '</details>',
+                '',
+              );
+            }
+            bodyLines.push('---', footer, '', marker);
+            const body = bodyLines.join('\n');
+
+            // Labels before the review: a cancelled run may then leave a stale
+            // `changes-requested` without a review (recoverable) but never an
+            // `approved` label in front of a blocking review. A failed label
+            // write is retried, and the run fails at the end so a later run
+            // reconciles the labels through the posted review.
+            const labelled = await setVerdictLabels(prNumber, verdict, hasBlocking);
+            if (!labelled) warn('the verdict label could not be applied; the next run will reconcile it');
 
             const payload = { body, event: 'COMMENT', commit_id: headSha, comments: inline };
             stage = 'posting the review';
@@ -390,31 +686,8 @@ jobs:
                 },
               });
             }
-            const hasFindings = inline.length > 0 || dropped > 0;
-            const verdict = hasFindings ? 'bugsy:changes-requested' : 'bugsy:approved';
-            const opposite = hasFindings ? 'bugsy:approved' : 'bugsy:changes-requested';
-            try {
-              await api(`/repos/${REPO}/issues/${prNumber}/labels`, {
-                method: 'POST',
-                body: { labels: [verdict] },
-              });
-              info(`applied label ${verdict}`);
-            } catch (e) {
-              warn(`could not apply the ${verdict} label: ${e.message}`);
-            }
-            try {
-              await api(`/repos/${REPO}/issues/${prNumber}/labels/${encodeURIComponent(opposite)}`, { method: 'DELETE' });
-            } catch (e) {
-              if (e.status !== 404) warn(`could not remove the ${opposite} label: ${e.message}`);
-            }
-            if (hasFindings) {
-              try {
-                await api(`/repos/${REPO}/issues/${prNumber}/labels/ready-for-review`, { method: 'DELETE' });
-              } catch (e) {
-                if (e.status !== 404) warn(`could not remove the ready-for-review label: ${e.message}`);
-              }
-            }
-            info(`review posted for #${prNumber} at ${headSha.slice(0, 12)} (${inline.length} inline, ${dropped} dropped)`);
+            info(`review posted for #${prNumber} at ${headSha.slice(0, 12)} (round ${round}, ${inline.length} inline, ${unattached.length} unattached, ${verdict})`);
+            if (!labelled) process.exit(1);
           })().catch((e) => {
             const cause = e && e.cause && (e.cause.code || e.cause.message)
               ? ` (${e.cause.code || e.cause.message})`
