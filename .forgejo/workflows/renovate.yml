@@ -2,7 +2,8 @@ name: renovate
 
 # Bill [bot] keeps dependencies up to date: one pull request per outdated
 # package in package.json (lockfile and release notes included). Each update PR
-# is reviewed by Bugsy [bot]; the human owner merges.
+# is reviewed by Bugsy [bot] and merged by the approver, or left to the human
+# owner when the approver escalates.
 #
 # The reconcile timer keeps this workflow in sync in every repository that has a
 # package.json, so do not edit it here. The per-project cadence and rules live
