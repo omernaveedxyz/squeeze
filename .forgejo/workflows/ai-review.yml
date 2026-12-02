@@ -2,7 +2,8 @@ name: ai-review
 
 # Bugsy [bot] reviews pull requests: a summary plus inline comments on the
 # changed lines. Reviews are advisory (the COMMENT event): the bot never
-# approves, requests changes, or merges. A human owner always merges. After
+# approves, requests changes, or merges. The approver (Lance) merges what it
+# can verify; the human owner merges what the approver escalates. After
 # posting, it applies a label: `bugsy:approved` when it found no blocking
 # (warning/error) issues, otherwise `bugsy:changes-requested` (Red picks that
 # up and addresses it). Re-reviews are incremental and converge: earlier
@@ -644,7 +645,7 @@ jobs:
               : hasBlocking ? 'needs-human' : 'bugsy:approved';
             const footer = hasBlocking && overBudget
               ? `_Automated advisory review by **Bugsy [bot]** (round ${round}). It found blocking issues but the ${MAX_REVIEW_ROUNDS}-round review budget is spent, so it is handing this pull request to a human owner._`
-              : `_Automated advisory review by **Bugsy [bot]**, round ${round} of at most ${MAX_REVIEW_ROUNDS}. It never approves or blocks; a human owner reviews and merges._`;
+              : `_Automated advisory review by **Bugsy [bot]**, round ${round} of at most ${MAX_REVIEW_ROUNDS}. It never approves or blocks: the approver merges what it can verify, and the human owner merges what the approver escalates._`;
 
             const bodyLines = [summary || '_(no summary returned)_', ''];
             if (unattached.length) {
