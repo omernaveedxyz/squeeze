@@ -1,0 +1,953 @@
+name: ai-approve
+
+# Lance [bot] is the approver: it decides whether an agent-authored pull request
+# is safe to merge into the default branch. It reads the pull request, the
+# reviewer's findings, the agents' comments and the repository checks, weighs
+# the risk of a defect (damage, security, sustainability, performance) and
+# either rebase-merges the pull request or leaves it for the human owner with
+# the `needs-human` label.
+#
+# The trigger is `pull_request_target`, not `pull_request`: the approver holds a
+# token that can merge, so its workflow must always come from the default
+# branch. With `pull_request` (for a branch inside this repository) Forgejo runs
+# the workflow from the pull request's head, which would let a pull request
+# change the approval logic. `pull_request_target` runs this file from the
+# default branch and still delivers the pull request payload; the job never
+# checks code out and reads everything through the API.
+#
+# It runs when the reviewer approves (`bugsy:approved`) or the development agent
+# marks the pull request ready (`ready-for-review`), on later pushes to such a
+# pull request, when `needs-human` is removed (the human owner asking for another
+# look), and on manual dispatch. `github.event_name` is always
+# `pull_request_target`; the activity is `github.event.action`. Forgejo exposes
+# the raw webhook action (`synchronized`, `label_updated`, `label_cleared`), so
+# the script normalizes those to the GitHub activity names before filtering.
+# The deterministic gates below decide whether the model is asked at all: agent
+# author, open and non-draft, a Bugsy verdict on the exact head, no blocking
+# findings, all repository checks green, mergeable, and the head unchanged at
+# merge time (`head_commit_id` makes the server reject a race). When the model
+# is unsure it must escalate.
+#
+# A merge uses the rebase method. Merge failures (for example a rebase conflict
+# the mergeable flag did not predict) are reported as an escalation, never
+# retried blindly.
+#
+# The job needs two organization-level Actions secrets:
+#   AI_APPROVER_LLM_API_KEY  OpenCode Go API token used by the model
+#   AI_APPROVER_TOKEN        Forgejo token of the Lance bot account
+# Without them the job logs a warning and exits successfully. Escalations are
+# emailed through the internal mail relay; merging is never silent. The relay
+# and addresses come from organization Actions variables, so the canonical
+# workflow stays repository-agnostic.
+#
+# A crash is an escalation, never a silent stall. The 60-minute timeout covers
+# the worst case (15 min review wait + 10 min status wait + three 420 s model
+# attempts and retry delays) plus API retry slack.
+#
+# This file is the canonical template. The reconcile timer on the Forgejo host
+# copies it into every repository of the organization as
+# .forgejo/workflows/ai-approve.yml, and the ansible playbook seeds it into the
+# template repositories. Edit it here, never in the generated repositories.
+
+on:
+  pull_request_target:
+    types: [labeled, unlabeled, synchronize, reopened]
+  # Manual re-run (for example after the human owner removed `needs-human`).
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to evaluate
+        required: true
+
+# One run per pull request. A newer event (a push, a label) supersedes an older
+# evaluation; the merge step re-validates the head against the database before
+# merging, so a cancellation can only ever lose a decision, never apply a stale
+# one.
+concurrency:
+  group: ai-approve-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  approve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FORGEJO_API_URL: ${{ github.server_url }}/api/v1
+      AI_APPROVER_PR_NUMBER: ${{ github.event.pull_request.number }}
+      AI_APPROVER_DISPATCH_PR: ${{ github.event.inputs.pr_number }}
+      # `github.event_name` is always `pull_request_target`; the activity type
+      # is `github.event.action` (empty on a manual dispatch, so fall back).
+      AI_APPROVER_EVENT: ${{ github.event.action || github.event_name }}
+      AI_APPROVER_LABEL: ${{ github.event.label.name }}
+      AI_APPROVER_MODEL: opencode-go/glm-5.3
+      AI_APPROVER_REVIEWER: bugsy
+      AI_APPROVER_BOTS: red,bill
+      OPENCODE_VERSION: "2.4.2"
+      OPENCODE_API_KEY: ${{ secrets.AI_APPROVER_LLM_API_KEY }}
+      AI_APPROVER_TOKEN: ${{ secrets.AI_APPROVER_TOKEN }}
+      AI_APPROVER_SMTP_HOST: ${{ vars.AI_APPROVER_SMTP_HOST }}
+      AI_APPROVER_NOTIFY_EMAIL: ${{ vars.AI_APPROVER_NOTIFY_EMAIL }}
+      AI_APPROVER_FROM_EMAIL: ${{ vars.AI_APPROVER_FROM_EMAIL }}
+    steps:
+      - name: Install OpenCode
+        run: |
+          set -euo pipefail
+          dest="$HOME/.cache/ai-approve-opencode"
+          if [ -x "$dest/bin/opencode" ]; then
+            echo "OpenCode v${OPENCODE_VERSION} is already installed"
+            exit 0
+          fi
+          base="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}"
+          archive="opencode-linux-x64.tar.gz"
+          mkdir -p "$dest" /tmp/opencode-extract
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS" -o /tmp/opencode-SHA256SUMS
+          (cd /tmp && grep " $archive\$" opencode-SHA256SUMS | sha256sum -c -)
+          tar -xzf "/tmp/$archive" -C /tmp/opencode-extract
+          bin="$(find /tmp/opencode-extract -type f -name opencode -print -quit)"
+          [ -n "$bin" ] || bin="$(find /tmp/opencode-extract -type f -perm -u+x -print -quit)"
+          test -n "$bin"
+          mkdir -p "$dest/bin"
+          install -m 0755 "$bin" "$dest/bin/opencode"
+          "$dest/bin/opencode" --version
+
+      - name: Evaluate the pull request
+        run: |
+          set -u
+          cat > /tmp/ai-approve.js <<'NODE'
+          'use strict';
+
+          const { spawnSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const os = require('node:os');
+          const path = require('node:path');
+
+          const MODEL = process.env.AI_APPROVER_MODEL || 'opencode-go/glm-5.3';
+          const TOKEN = process.env.AI_APPROVER_TOKEN || '';
+          const LLM_KEY = process.env.OPENCODE_API_KEY || '';
+          const REPO = process.env.FORGEJO_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
+          // Forgejo reports the raw webhook action (`synchronized`,
+          // `label_updated`, `label_cleared`); normalize it to the activity
+          // name used by the `on.pull_request_target.types` filter. The
+          // fallback keeps a manual dispatch (`workflow_dispatch`) working.
+          const RAW_EVENT = process.env.AI_APPROVER_EVENT || process.env.GITHUB_EVENT_NAME || '';
+          const EVENT_ALIASES = {
+            synchronized: 'synchronize',
+            label_updated: 'labeled',
+            label_cleared: 'unlabeled',
+          };
+          const EVENT = EVENT_ALIASES[RAW_EVENT] || RAW_EVENT;
+          const TRIGGER_LABEL = process.env.AI_APPROVER_LABEL || '';
+          const REVIEWER = (process.env.AI_APPROVER_REVIEWER || 'bugsy').toLowerCase();
+          const BOTS = (process.env.AI_APPROVER_BOTS || 'red,bill')
+            .split(',').map((name) => name.trim().toLowerCase()).filter(Boolean);
+          const SMTP_HOST = process.env.AI_APPROVER_SMTP_HOST || '';
+          const NOTIFY = process.env.AI_APPROVER_NOTIFY_EMAIL || '';
+          const FROM = process.env.AI_APPROVER_FROM_EMAIL || '';
+
+          const MAX_DIFF_CHARS = 120000;
+          const MAX_REQUESTED_COMMENTS = 40;
+          const MAX_COMMENTS_CHARS = 14000;
+          // Bugsy typically reviews a new head within a couple of minutes; the
+          // wait covers the race where a push triggers us before its review.
+          const REVIEW_WAIT_MS = 900000;
+          const STATUS_WAIT_MS = 600000;
+          // Give a just-triggered workflow a moment to publish its first
+          // status; after that, zero statuses means "unverified", not "pass".
+          const CHECKS_GRACE_MS = 60000;
+          const ATTEMPTS = 3;
+          const ATTEMPT_TIMEOUT_MS = 300000;
+          const ATTEMPT_TIMEOUT_MAX_MS = 420000;
+          const RETRY_DELAYS_MS = [15000, 30000];
+          const APPROVAL_LABELS = ['ready-for-review', 'bugsy:approved'];
+          const LABEL_HUMAN = 'needs-human';
+          const SKIP_FILE = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.DS_Store)$|(^|\/)(dist|build|node_modules|vendor)\/|\.min\.(js|css)$/;
+
+          const info = (m) => console.log(`[ai-approve] ${m}`);
+          const warn = (m) => console.error(`[ai-approve] warning: ${m}`);
+          const fail = (m) => { console.error(`[ai-approve] error: ${m}`); process.exit(1); };
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          let apiBase = '';
+          for (const candidate of [process.env.FORGEJO_API_URL, process.env.GITHUB_API_URL]) {
+            if (candidate && /^https?:\/\//.test(candidate)) { apiBase = candidate; break; }
+          }
+          if (!apiBase) {
+            const server = process.env.FORGEJO_SERVER_URL || process.env.GITHUB_SERVER_URL || process.env.GITEA_SERVER_URL;
+            if (server && /^https?:\/\//.test(server)) apiBase = server;
+          }
+          apiBase = apiBase.replace(/\/+$/, '').replace(/([^:])\/{2,}/g, '$1/');
+          if (apiBase && !/\/api\/v1$/.test(apiBase)) apiBase += '/api/v1';
+
+          if (!apiBase) fail('cannot determine the Forgejo API URL');
+          if (!REPO) fail('cannot determine the repository (GITHUB_REPOSITORY is empty)');
+          if (!TOKEN) { warn('AI_APPROVER_TOKEN is empty; skipping the approval'); process.exit(0); }
+          if (!LLM_KEY) { warn('AI_APPROVER_LLM_API_KEY is empty; skipping the approval'); process.exit(0); }
+          info(`approving ${REPO} via ${apiBase} with ${MODEL}`);
+
+          let stage = 'starting';
+          // Kept outside the main flow so an unexpected crash can still hand
+          // the pull request to the human owner instead of failing silently.
+          const current = { number: null, pr: null, head: '' };
+
+          async function fetchWithRetry(url, options, attempts) {
+            const tries = attempts || 3;
+            let lastError;
+            for (let attempt = 1; attempt <= tries; attempt++) {
+              try {
+                return await fetch(url, { ...options, signal: AbortSignal.timeout(120000) });
+              } catch (e) {
+                lastError = e;
+                const cause = e && e.cause && (e.cause.code || e.cause.message)
+                  ? ` (${e.cause.code || e.cause.message})`
+                  : '';
+                warn(`request to ${url} failed on attempt ${attempt}/${tries}${cause}`);
+                if (attempt < tries) await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+              }
+            }
+            throw lastError;
+          }
+
+          async function api(route, { method = 'GET', body, raw = false } = {}) {
+            const headers = { Authorization: `token ${TOKEN}`, 'Accept-Encoding': 'identity' };
+            if (body !== undefined) headers['Content-Type'] = 'application/json';
+            // Retry reads on transient network errors; never retry writes, so a
+            // lost response cannot merge twice or post a duplicate comment.
+            const res = await fetchWithRetry(`${apiBase}${route}`, {
+              method,
+              headers,
+              body: body === undefined ? undefined : JSON.stringify(body),
+            }, method === 'GET' ? 3 : 1);
+            if (!res.ok) {
+              const text = await res.text().catch(() => '');
+              const err = new Error(`${method} ${route} -> HTTP ${res.status} ${text.slice(0, 400)}`);
+              err.status = res.status;
+              throw err;
+            }
+            if (raw) return res.text();
+            if (res.status === 204) return null;
+            return res.json();
+          }
+
+          function resolvePullNumber() {
+            const number = Number(process.env.AI_APPROVER_PR_NUMBER || process.env.AI_APPROVER_DISPATCH_PR || 0);
+            if (number) return number;
+            fail('could not determine the pull request number (dispatch requires pr_number)');
+          }
+
+          async function labelNames(prNumber) {
+            try {
+              const labels = await api(`/repos/${REPO}/issues/${prNumber}/labels?limit=50`);
+              return new Set((Array.isArray(labels) ? labels : []).map((label) => String(label.name || '')));
+            } catch (e) {
+              warn(`could not read the labels: ${e.message}`);
+              // Never merge on unknown label state.
+              throw e;
+            }
+          }
+
+          async function fetchComments(prNumber) {
+            const comments = [];
+            for (let page = 1; page <= 10; page++) {
+              const batch = await api(`/repos/${REPO}/issues/${prNumber}/comments?limit=50&page=${page}`);
+              if (!Array.isArray(batch) || !batch.length) break;
+              comments.push(...batch);
+              if (batch.length < 50) break;
+            }
+            return comments;
+          }
+
+          async function addLabel(prNumber, label) {
+            try {
+              await api(`/repos/${REPO}/issues/${prNumber}/labels`, { method: 'POST', body: { labels: [label] } });
+              info(`applied label ${label}`);
+            } catch (e) {
+              if (e.status === 404 || e.status === 422) return;
+              warn(`could not apply the ${label} label: ${e.message}`);
+            }
+          }
+
+          async function comment(prNumber, body) {
+            await api(`/repos/${REPO}/issues/${prNumber}/comments`, { method: 'POST', body: { body } });
+          }
+
+          async function sendEmail(subject, text) {
+            if (!SMTP_HOST || !NOTIFY || !FROM) { warn('email is not configured; skipping'); return; }
+            const mail = [
+              `From: Lance [bot] <${FROM}>`,
+              `To: ${NOTIFY}`,
+              `Subject: ${subject}`,
+              'Content-Type: text/plain; charset=utf-8',
+              '',
+              text,
+            ].join('\r\n');
+            const file = path.join(os.tmpdir(), `ai-approve-mail-${Date.now()}.eml`);
+            fs.writeFileSync(file, mail, 'utf8');
+            // The homelab mail relay takes plain SMTP from the internal network;
+            // curl keeps the sender small (node has no SMTP client).
+            const run = spawnSync('curl', [
+              '--silent', '--show-error', '--max-time', '20',
+              '--url', `smtp://${SMTP_HOST}:25`,
+              '--mail-from', FROM,
+              '--mail-rcpt', NOTIFY,
+              '--upload-file', file,
+            ], { encoding: 'utf8' });
+            fs.rmSync(file, { force: true });
+            if (run.status !== 0) warn(`could not send the escalation email: ${(run.stderr || '').trim() || `exit ${run.status}`}`);
+            else info(`emailed ${NOTIFY}`);
+          }
+
+          // --- Reading the reviewer's verdict ---------------------------------
+          // Bugsy marks each review with the head it examined, so a stale
+          // approval from an earlier head can never be mistaken for the
+          // current one.
+          function reviewMarker(headSha) { return `<!-- ai-review:head=${headSha} -->`; }
+
+          function severityOf(item) {
+            const raw = String(item.body || '').trim();
+            const match = raw.match(/^\*\*(info|warning|error)\*\*\s+[—-]\s+([\s\S]*)$/);
+            return { severity: match ? match[1] : 'info', text: (match ? match[2] : raw).trim() };
+          }
+
+          function parseUnattached(body) {
+            const findings = [];
+            for (const line of String(body || '').split('\n')) {
+              const match = line.match(/^- `(.+?)` \(\*\*(info|warning|error)\*\*\) — ([\s\S]*)$/);
+              if (!match) continue;
+              const pathMatch = match[1].match(/^(.*?)(?::(\d+))?$/);
+              findings.push({
+                path: pathMatch ? pathMatch[1] : match[1],
+                line: pathMatch && pathMatch[2] ? Number(pathMatch[2]) : null,
+                severity: match[2],
+                text: match[3].trim().slice(0, 800),
+              });
+            }
+            return findings;
+          }
+
+          async function readReview(prNumber, headSha) {
+            const reviews = await api(`/repos/${REPO}/pulls/${prNumber}/reviews?limit=50`);
+            const mine = (Array.isArray(reviews) ? reviews : [])
+              .filter((review) => ((review.user || {}).login || '').toLowerCase() === REVIEWER
+                && typeof review.body === 'string' && review.body.includes(reviewMarker(headSha)))
+              .sort((a, b) => String(a.submitted_at || '').localeCompare(String(b.submitted_at || '')));
+            if (!mine.length) return null;
+            const review = mine[mine.length - 1];
+            let inline = [];
+            let inlineError = '';
+            try {
+              inline = await api(`/repos/${REPO}/pulls/${prNumber}/reviews/${review.id}/comments?limit=50`);
+              if (!Array.isArray(inline)) inline = [];
+            } catch (e) {
+              warn(`could not read the review comments: ${e.message}`);
+              inline = null;
+              inlineError = e.message;
+            }
+            // Unreadable evidence is blocking, but the caller must escalate it
+            // instead of treating it like a real changes-requested verdict.
+            const unreadable = inline === null;
+            const bodyFindings = parseUnattached(review.body);
+            const blocking = unreadable
+              || inline.some((item) => severityOf(item).severity !== 'info')
+              || bodyFindings.some((finding) => finding.severity !== 'info');
+            return {
+              review,
+              inline: inline || [],
+              bodyFindings,
+              blocking,
+              unreadable,
+              inlineError,
+            };
+          }
+
+          async function waitForReview(prNumber, headSha, timeoutMs) {
+            const deadline = Date.now() + timeoutMs;
+            for (;;) {
+              const found = await readReview(prNumber, headSha);
+              if (found) return found;
+              if (Date.now() >= deadline) return null;
+              info('waiting for the reviewer to examine this head');
+              await sleep(15000);
+              // A failing reviewer marks the pull request `needs-human`; the
+              // escalation already happened, so stop waiting for a verdict.
+              try {
+                if ((await labelNames(prNumber)).has(LABEL_HUMAN)) return { blocked: true };
+              } catch (e) {
+                warn(`could not re-read the labels while waiting: ${e.message}`);
+              }
+            }
+          }
+
+          // --- Reading the repository checks ----------------------------------
+          // The combined status includes the review and approval workflows
+          // themselves; those are judged by their own logic (the review marker
+          // above, the marker comment below), not by the job outcome, so they
+          // are left out of the CI gate. Everything else must be green.
+          function isOwnWorkflow(context) {
+            return /(^|[^a-z0-9])(ai-review|ai-approve)([^a-z0-9]|$)/i.test(String(context || ''));
+          }
+
+          async function readChecks(sha) {
+            const combined = await api(`/repos/${REPO}/commits/${sha}/status`);
+            const statuses = Array.isArray(combined && combined.statuses) ? combined.statuses : [];
+            const relevant = statuses.filter((item) => !isOwnWorkflow(item.context));
+            const pending = relevant.filter((item) => !['success', 'failure', 'error', 'warning'].includes(String(item.status)));
+            const failed = relevant.filter((item) => ['failure', 'error', 'warning'].includes(String(item.status)));
+            return { statuses: relevant, pending, failed };
+          }
+
+          function describeChecks(checks) {
+            if (!checks.statuses.length) return '(no checks reported for this commit)';
+            return checks.statuses.map((item) => {
+              const where = item.target_url ? ` ${item.target_url}` : '';
+              return `- ${item.context || 'check'}: ${item.status}${item.description ? ` (${item.description})` : ''}${where}`;
+            }).join('\n');
+          }
+
+          async function waitForChecks(sha, timeoutMs) {
+            const started = Date.now();
+            const deadline = started + timeoutMs;
+            for (;;) {
+              const checks = await readChecks(sha);
+              if (!checks.statuses.length && Date.now() - started < CHECKS_GRACE_MS) {
+                info('waiting briefly for the first repository check');
+                await sleep(10000);
+                continue;
+              }
+              if (!checks.pending.length) return checks;
+              if (Date.now() >= deadline) return checks;
+              info(`waiting for ${checks.pending.length} check(s) to finish`);
+              await sleep(20000);
+            }
+          }
+
+          // --- Building the evidence for the model ----------------------------
+          function annotateDiff(text) {
+            const files = [];
+            let cur = null;
+            let oldPath = null;
+            let inHunks = false;
+            let newLine = 0;
+            let oldLine = 0;
+            for (const raw of text.split('\n')) {
+              if (raw.startsWith('diff --git ')) { cur = null; oldPath = null; inHunks = false; continue; }
+              if (!inHunks) {
+                if (raw.startsWith('--- ')) {
+                  const p = raw.slice(4).trim();
+                  oldPath = p === '/dev/null' ? null : p.replace(/^a\//, '');
+                  continue;
+                }
+                if (raw.startsWith('+++ ')) {
+                  const p = raw.slice(4).trim();
+                  // A deleted file has `+++ /dev/null`; take its path from the
+                  // `--- a/` side so the deletion is part of the evidence.
+                  const deleted = p === '/dev/null';
+                  const name = deleted ? oldPath : p.replace(/^b\//, '');
+                  cur = name ? { path: name, lines: [], deleted } : null;
+                  if (cur) {
+                    if (deleted) cur.lines.push('[file deleted]');
+                    files.push(cur);
+                  }
+                  continue;
+                }
+                if (raw.startsWith('Binary files ')) { if (cur) cur.lines.push('[binary file, not shown]'); continue; }
+                if (raw.startsWith('\\')) continue;
+              }
+              if (raw.startsWith('@@')) {
+                inHunks = true;
+                const mNew = raw.match(/\+(\d+)/);
+                const mOld = raw.match(/-(\d+)/);
+                newLine = mNew ? Number(mNew[1]) : 0;
+                oldLine = mOld ? Number(mOld[1]) : 0;
+                cur && cur.lines.push(`@@ ${raw.slice(2).trim()} @@`);
+                continue;
+              }
+              if (!cur) continue;
+              if (raw.startsWith('\\')) continue;
+              if (raw.startsWith('+')) { cur.lines.push(`+${String(newLine).padStart(5)} | ${raw.slice(1)}`); newLine++; continue; }
+              if (raw.startsWith('-')) {
+                // Deleted files have no new-file line, so number their removed
+                // lines from the old file instead.
+                const prefix = cur.deleted ? `-${String(oldLine).padStart(5)}` : '-      ';
+                cur.lines.push(`${prefix} | ${raw.slice(1)}`);
+                oldLine++;
+                continue;
+              }
+              if (raw.length > 0) { cur.lines.push(` ${String(newLine).padStart(5)} | ${raw.slice(1)}`); newLine++; oldLine++; }
+            }
+            return files.filter((file) => file.lines.length > 0);
+          }
+
+          function trim(value, max) {
+            const text = String(value == null ? '' : value).trim();
+            return text.length > max ? `${text.slice(0, max)}\n[truncated]` : text;
+          }
+
+          function buildPrompt(context) {
+            const { pr, agentsMd, diffText, reviewText, findingsText, commentsText, checksText } = context;
+            const stats = `${pr.changed_files || 0} file(s), +${pr.additions || 0} -${pr.deletions || 0}`;
+            const lines = [
+              'You are Lance, the approver for a private homelab organization whose repositories',
+              'are developed by autonomous coding agents. A pull request authored by an agent',
+              'has passed the automated reviewer and the development agent marked it ready. You',
+              'decide whether it may be merged into the default branch.',
+              '',
+              'Merging is not free: in an infrastructure repository a merge to the default branch',
+              'deploys production immediately, and in an application repository it permanently',
+              'changes the deployed site. Weigh the damage a defect would do, not only the',
+              'likelihood of one.',
+              '',
+              'Decision policy:',
+              '- Merge only when you are confident the change is correct, complete and safe to',
+              '  land now: the evidence supports it, the change is contained, security and data',
+              '  are protected, the checks cover the risk the change carries, and a revert would',
+              '  be straightforward.',
+              '- Escalate (leave it to the human owner) whenever you cannot determine that',
+              '  merging is safe, and in particular when any of these apply:',
+              '  * destructive or irreversible operations (deletions, migrations, data loss,',
+              '    force-type behaviour, credential or secret rotation);',
+              '  * security-sensitive changes (authentication or authorization, permissions,',
+              '    secret handling, network exposure, input validation, supply chain);',
+              '  * changes to the agent machinery or CI itself (workflows, reconcile, bot tokens,',
+              '    branch protection, this approver);',
+              '  * infrastructure-layer changes (host provisioning, virtual machines, storage,',
+              '    firewalls) in an infrastructure repository;',
+              '  * unresolved disagreement between agents, or a pull request body whose claims',
+              '    are not backed by the evidence (for example "tested" with no test result);',
+              '  * a diff too large or too noisy to judge from the evidence below;',
+              '  * checks that do not cover the risky part of the change.',
+              '- Do not merge to be helpful. An escalation is a correct outcome: the human owner',
+              '  merges what you cannot determine.',
+              '',
+              'Respond with ONLY a single JSON object (no markdown fences, no prose around it):',
+              '{"verdict":"merge"|"escalate",',
+              ' "summary":"concise markdown decision and reasoning, at most about 1500 characters",',
+              ' "risks":[{"area":"risk|security|sustainability|performance|scope|verification",',
+              '           "severity":"info|warning|error","note":"one sentence"}]}',
+              '',
+              '--- Pull request ---',
+              `Title: ${pr.title || '(no title)'}`,
+              `Author: ${(pr.user && pr.user.login) || 'unknown'}`,
+              `Base: ${pr.base && pr.base.ref} <- head: ${pr.head && pr.head.ref}`,
+              `Head commit: ${pr.head && pr.head.sha}`,
+              `Stats: ${stats}`,
+              '',
+              pr.body ? `Description:\n${trim(pr.body, 6000)}` : 'Description: (none)',
+              '',
+              '--- Repository conventions (AGENTS.md) ---',
+              agentsMd || '(none)',
+              '',
+              '--- The reviewer\'s verdict on this head ---',
+              reviewText || '(the reviewer returned no summary)',
+              '',
+              '--- Inline findings from the reviewer ---',
+              findingsText || '(no inline findings)',
+              '',
+              '--- The development agent\'s comments on this pull request (oldest first) ---',
+              commentsText || '(no comments)',
+              '',
+              '--- Repository checks on this head ---',
+              checksText || '(no checks reported)',
+              '',
+              '--- Annotated diff (new-file line numbers on the left) ---',
+              diffText,
+            ];
+            return lines.join('\n');
+          }
+
+          function extractModelText(stdout) {
+            let text = '';
+            for (const line of stdout.split('\n')) {
+              if (!line.trim()) continue;
+              let ev;
+              try { ev = JSON.parse(line); } catch { continue; }
+              if (ev && ev.type === 'text' && ev.part && ev.part.type === 'text' && typeof ev.part.text === 'string') {
+                text = ev.part.text;
+              }
+            }
+            return text;
+          }
+
+          function extractJson(text) {
+            const candidates = [];
+            const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+            if (fenced) candidates.push(fenced[1]);
+            const start = text.indexOf('{');
+            const end = text.lastIndexOf('}');
+            if (start !== -1 && end > start) candidates.push(text.slice(start, end + 1));
+            candidates.push(text);
+            for (const candidate of candidates) {
+              try { return JSON.parse(candidate); } catch { /* keep trying */ }
+            }
+            return null;
+          }
+
+          function commentBody(headSha, parsed) {
+            const risks = (Array.isArray(parsed.risks) ? parsed.risks : [])
+              .filter((risk) => risk && typeof risk === 'object' && risk.note)
+              .slice(0, 10);
+            const lines = [`**Verdict: ${parsed.verdict === 'merge' ? 'merge' : 'escalate'}**`, '',
+              trim(parsed.summary, 3000) || '_(no summary returned)_'];
+            if (risks.length) {
+              lines.push('', '<details><summary>Risk notes</summary>', '');
+              for (const risk of risks) {
+                const area = String(risk.area || 'risk').replace(/\|/g, '/');
+                const severity = ['info', 'warning', 'error'].includes(String(risk.severity)) ? String(risk.severity) : 'info';
+                lines.push(`- **${area}** (${severity}) — ${trim(risk.note, 500)}`);
+              }
+              lines.push('', '</details>');
+            }
+            const footer = parsed.verdict === 'merge'
+              ? '_Merged by **Lance [bot]** with the rebase method. It merges agent pull requests only when the reviewer verdict, the repository checks and its own risk assessment all agree._'
+              : '_Left for the human owner by **Lance [bot]**: it could not determine that merging is safe. Remove the `needs-human` label to let it evaluate the pull request again._';
+            lines.push('', '---', footer, '', `<!-- ai-approve:head=${headSha} -->`);
+            return lines.join('\n');
+          }
+
+          function alreadyDecided(comments, headSha) {
+            return (Array.isArray(comments) ? comments : []).some((item) =>
+              typeof item.body === 'string' && item.body.includes(`<!-- ai-approve:head=${headSha} -->`));
+          }
+
+          async function escalate(prNumber, pr, headSha, reason, parsed) {
+            const summary = parsed && parsed.summary
+              ? parsed.summary
+              : reason;
+            const note = [
+              `**Left for the human owner** — ${reason}`,
+              '',
+              trim(summary, 2500) || reason,
+              '',
+              '---',
+              '_Automated assessment by **Lance [bot]**. It merges agent pull requests only after the reviewer\'s verdict, the repository checks and its own risk assessment agree; anything it cannot determine is left to the human owner._',
+              '',
+              `<!-- ai-approve:head=${headSha} -->`,
+            ].join('\n');
+            await comment(prNumber, note);
+            await addLabel(prNumber, LABEL_HUMAN);
+            await sendEmail(
+              `[lance] ${REPO}#${prNumber} needs a human`,
+              `${(pr && pr.html_url) || `${apiBase.replace(/\/api\/v1$/, '')}/${REPO}/pulls/${prNumber}`}\n\n${reason}\n\n${trim(summary, 1500)}`,
+            );
+            info(`escalated #${prNumber}: ${reason}`);
+          }
+
+          (async () => {
+            stage = 'resolving the pull request number';
+            const prNumber = resolvePullNumber();
+            stage = 'loading the pull request';
+            const pr = await api(`/repos/${REPO}/pulls/${prNumber}`);
+            if (!pr) { warn(`pull request #${prNumber} does not exist`); return; }
+            const author = ((pr.user || {}).login || '').toLowerCase();
+            if (!BOTS.includes(author)) {
+              info(`#${prNumber} is authored by ${author || 'unknown'}; it is not an agent pull request`);
+              return;
+            }
+            if (pr.state !== 'open') { info(`#${prNumber} is ${pr.state}; nothing to do`); return; }
+            if (pr.draft) { info(`#${prNumber} is a draft; not approving`); return; }
+
+            const headSha = (pr.head || {}).sha || '';
+            if (!headSha) { warn('could not determine the head commit; skipping'); return; }
+
+            const repository = await api(`/repos/${REPO}`);
+            const defaultBranch = (repository && repository.default_branch) || 'main';
+            if (!pr.base || pr.base.ref !== defaultBranch) {
+              info(`#${prNumber} targets ${pr.base && pr.base.ref}, not the default branch ${defaultBranch}; not merging`);
+              return;
+            }
+            current.number = prNumber;
+            current.pr = pr;
+            current.head = headSha;
+
+            stage = 'reading the labels';
+            const labels = await labelNames(prNumber);
+            const dispatch = EVENT === 'workflow_dispatch';
+            // Removing `needs-human` (or dispatching manually) is an explicit
+            // request for a fresh look; every other event is automatic.
+            const rearm = dispatch || (EVENT === 'unlabeled' && TRIGGER_LABEL === LABEL_HUMAN);
+            if (labels.has(LABEL_HUMAN) && !rearm) {
+              info(`#${prNumber} already needs a human; not re-evaluating automatically`);
+              return;
+            }
+            if (!dispatch) {
+              if (!['labeled', 'unlabeled', 'synchronize', 'reopened'].includes(EVENT)) {
+                info(`ignoring ${EVENT} events`);
+                return;
+              }
+              if (EVENT === 'labeled' && !APPROVAL_LABELS.includes(TRIGGER_LABEL)) {
+                info(`ignoring the ${TRIGGER_LABEL || 'unknown'} label`);
+                return;
+              }
+              if (EVENT === 'unlabeled' && TRIGGER_LABEL !== LABEL_HUMAN) {
+                info(`ignoring the ${TRIGGER_LABEL || 'unknown'} label`);
+                return;
+              }
+              if (!APPROVAL_LABELS.some((label) => labels.has(label))) {
+                info(`#${prNumber} has no approval label yet`);
+                return;
+              }
+            }
+
+            stage = 'reading the existing comments';
+            const existing = await fetchComments(prNumber);
+            if (!rearm && alreadyDecided(existing, headSha)) {
+              info(`#${prNumber} at ${headSha.slice(0, 12)} was already decided; nothing to do`);
+              return;
+            }
+
+            stage = 'waiting for the reviewer';
+            const found = await waitForReview(prNumber, headSha, REVIEW_WAIT_MS);
+            if (!found) {
+              await escalate(prNumber, pr, headSha,
+                `the reviewer has not posted a verdict on this head (${headSha.slice(0, 12)})`);
+              return;
+            }
+            if (found.blocked) {
+              info(`#${prNumber} was marked needs-human while waiting; leaving it there`);
+              return;
+            }
+            if (found.blocking && found.unreadable) {
+              // A genuine changes-requested verdict is Red's job to address and
+              // Bugsy re-reviews it. Unreadable evidence is different: nothing
+              // re-triggers this run, so escalate rather than stall silently.
+              await escalate(prNumber, pr, headSha,
+                `the reviewer's findings on this head could not be read (${found.inlineError || 'unknown error'})`);
+              return;
+            }
+            if (found.blocking) {
+              info(`#${prNumber} at ${headSha.slice(0, 12)} still has blocking review findings; not approving`);
+              return;
+            }
+
+            stage = 'waiting for the repository checks';
+            const checks = await waitForChecks(headSha, STATUS_WAIT_MS);
+            const moved = (await api(`/repos/${REPO}/pulls/${prNumber}`) || {}).head || {};
+            if (moved.sha && moved.sha !== headSha) {
+              info(`the head moved to ${moved.sha.slice(0, 12)} while waiting for the checks; leaving it to the next run`);
+              return;
+            }
+            if (!checks.statuses.length) {
+              // Do not pass the CI gate vacuously: a repository whose Actions
+              // results are invisible here (or that has no checks at all) is
+              // unverified, so a human decides.
+              await escalate(prNumber, pr, headSha,
+                'no repository checks were reported on this head');
+              return;
+            }
+            if (checks.pending.length || checks.failed.length) {
+              const names = [...checks.pending, ...checks.failed].map((item) => `${item.context || 'check'}=${item.status}`);
+              await escalate(prNumber, pr, headSha,
+                `the repository checks on this head are not green: ${names.join(', ')}`);
+              return;
+            }
+
+            stage = 'reading the pull request diff';
+            const diff = await api(`/repos/${REPO}/pulls/${prNumber}.diff`, { raw: true });
+            if (!diff || !diff.trim()) {
+              await escalate(prNumber, pr, headSha, 'the pull request has no readable diff');
+              return;
+            }
+
+            stage = 'reading the repository conventions';
+            let agentsMd = '';
+            try {
+              const file = await api(`/repos/${REPO}/contents/AGENTS.md?ref=${encodeURIComponent(pr.base.ref)}`);
+              if (file && file.content) agentsMd = Buffer.from(file.content, 'base64').toString('utf8');
+            } catch (e) {
+              if (e.status !== 404) warn(`could not read AGENTS.md: ${e.message}`);
+            }
+            if (agentsMd.length > 12000) agentsMd = `${agentsMd.slice(0, 12000)}\n[truncated]`;
+
+            const files = annotateDiff(diff);
+            const included = [];
+            const skipped = [];
+            let used = 0;
+            for (const file of files) {
+              if (SKIP_FILE.test(file.path)) { skipped.push(file.path); continue; }
+              const block = `\n### ${file.path}\n${file.lines.join('\n')}\n`;
+              if (used + block.length > MAX_DIFF_CHARS) { skipped.push(file.path); continue; }
+              included.push(block);
+              used += block.length;
+            }
+            const diffText = included.join('')
+              + (skipped.length ? `\n[diff trimmed: ${skipped.length} file(s) omitted for size or noise: ${skipped.slice(0, 10).join(', ')}]\n` : '');
+            if (!included.length) {
+              await escalate(prNumber, pr, headSha, 'no reviewable files in the diff');
+              return;
+            }
+
+            stage = 'collecting the conversation';
+            const thread = (Array.isArray(existing) ? existing : [])
+              .filter((item) => {
+                const login = ((item.user || {}).login || '').toLowerCase();
+                return login !== 'lance' && typeof item.body === 'string' && item.body.trim();
+              })
+              .slice(-MAX_REQUESTED_COMMENTS);
+            let commentsText = '';
+            for (const item of thread) {
+              const author2 = (item.user || {}).login || 'unknown';
+              commentsText += `**${author2}** wrote:\n${trim(item.body, 1200)}\n\n`;
+            }
+            if (commentsText.length > MAX_COMMENTS_CHARS) {
+              commentsText = `[earlier comments trimmed]\n\n${commentsText.slice(-MAX_COMMENTS_CHARS)}`;
+            }
+
+            const findings = [];
+            for (const item of found.inline) {
+              const { severity, text } = severityOf(item);
+              if (text) findings.push({ path: item.path || '?', line: item.line || item.original_line || null, severity, text: text.slice(0, 800) });
+            }
+            for (const item of found.bodyFindings) findings.push(item);
+            const findingsText = findings.map((finding) =>
+              `- ${finding.path}${finding.line ? `:${finding.line}` : ''} (${finding.severity}): ${finding.text}`).join('\n');
+
+            const prompt = buildPrompt({
+              pr,
+              agentsMd,
+              diffText,
+              reviewText: trim(found.review.body, 5000),
+              findingsText,
+              commentsText,
+              checksText: describeChecks(checks),
+            });
+
+            stage = 'asking the model';
+            const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-approve-')), 'prompt.md');
+            fs.writeFileSync(promptPath, prompt, 'utf8');
+            info(`asking ${MODEL} to judge ${files.length} file(s) (${used} chars of diff)`);
+            const attemptTimeoutMs = Math.min(ATTEMPT_TIMEOUT_MAX_MS, ATTEMPT_TIMEOUT_MS + Math.floor(used / 1000) * 1000);
+            let parsed = null;
+            let elapsed = 0;
+            let failure = 'no attempt';
+            for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+              const started = Date.now();
+              const run = spawnSync('opencode', [
+                'run', '--standalone', '--format', 'json', '-m', MODEL,
+                '--file', promptPath,
+                'Judge the attached pull request and reply with the requested JSON only.',
+              ], { encoding: 'utf8', timeout: attemptTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
+              elapsed = Math.round((Date.now() - started) / 1000);
+              if (run.error || run.status !== 0) {
+                failure = (run.error && run.error.message) || `exit ${run.status}`;
+                warn(`model attempt ${attempt}/${ATTEMPTS} failed after ${elapsed}s (${failure})`);
+                if (run.stderr) console.error(run.stderr.split('\n').slice(-8).join('\n'));
+              } else {
+                const answer = extractModelText(run.stdout || '');
+                const candidate = extractJson(answer);
+                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+                    && (candidate.verdict === 'merge' || candidate.verdict === 'escalate')) {
+                  parsed = candidate;
+                  info(`model call finished in ${elapsed}s (attempt ${attempt}/${ATTEMPTS}): ${candidate.verdict}`);
+                  break;
+                }
+                failure = 'the response was not a usable verdict';
+                warn(`model attempt ${attempt}/${ATTEMPTS} returned no usable verdict after ${elapsed}s`);
+                console.error(`[ai-approve] model output: ${String(answer).slice(0, 800)}`);
+              }
+              if (attempt < ATTEMPTS) {
+                const delayMs = RETRY_DELAYS_MS[attempt - 1] || RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
+                info(`retrying the model call in ${Math.round(delayMs / 1000)}s`);
+                await sleep(delayMs);
+              }
+            }
+            if (!parsed) {
+              await escalate(prNumber, pr, headSha,
+                `the model could not produce a verdict (${ATTEMPTS} attempts, the last one after ${elapsed}s: ${failure})`);
+              return;
+            }
+
+            if (parsed.verdict === 'escalate') {
+              await escalate(prNumber, pr, headSha, 'the approver was not confident the change is safe to merge', parsed);
+              return;
+            }
+
+            // Re-validate against the live pull request immediately before the
+            // merge: a push while the model was thinking makes this decision
+            // stale. `head_commit_id` also makes the server reject the merge if
+            // the head moves between this check and the merge request itself.
+            stage = 're-validating the pull request';
+            const fresh = await api(`/repos/${REPO}/pulls/${prNumber}`);
+            if (!fresh || fresh.state !== 'open') { info('the pull request is no longer open; not merging'); return; }
+            const freshHead = (fresh.head || {}).sha || '';
+            if (freshHead !== headSha) {
+              info(`the head moved to ${freshHead.slice(0, 12)} while judging; leaving it to the next run`);
+              return;
+            }
+            if (fresh.mergeable === false) {
+              await escalate(prNumber, pr, headSha, 'the pull request has merge conflicts', parsed);
+              return;
+            }
+
+            stage = 'merging';
+            let merged = null;
+            let mergeError = '';
+            try {
+              merged = await api(`/repos/${REPO}/pulls/${prNumber}/merge`, {
+                method: 'POST',
+                body: { Do: 'rebase', head_commit_id: headSha },
+              });
+            } catch (e) {
+              mergeError = e.message;
+              warn(`the merge failed: ${e.message}`);
+            }
+            if (!merged || merged.merged === false) {
+              // If a push (or another merge) raced this request, leave the pull
+              // request to the run that event triggered instead of freezing it
+              // with needs-human.
+              try {
+                const raced = await api(`/repos/${REPO}/pulls/${prNumber}`);
+                const racedHead = ((raced && raced.head) || {}).sha || '';
+                if (raced && (raced.state !== 'open' || (racedHead && racedHead !== headSha))) {
+                  info(`#${prNumber} changed during the merge (state ${raced.state}, head ${racedHead.slice(0, 12)}); leaving it to the next run`);
+                  return;
+                }
+              } catch (e) {
+                warn(`could not re-read the pull request after the merge failure: ${e.message}`);
+              }
+              // Make the failure visible and hand the pull request to the human
+              // owner. A rebase conflict can surface here even when the PR
+              // looked mergeable.
+              await comment(prNumber, [
+                '**Merge failed.** The approver decided to merge this pull request, but the rebase merge',
+                'did not complete (a rebase conflict, a protection rule or a race with a new push). It is',
+                'left for the human owner.',
+                '',
+                `<!-- ai-approve:head=${headSha} -->`,
+              ].join('\n'));
+              await addLabel(prNumber, LABEL_HUMAN);
+              await sendEmail(
+                `[lance] ${REPO}#${prNumber} could not be merged`,
+                `${fresh.html_url || ''}\n\nLance approved the change but the rebase merge failed.${mergeError ? `\n\n${mergeError}` : ''}`,
+              );
+              return;
+            }
+            // Comment only after the merge landed, so the recorded verdict can
+            // never describe a head that was not actually merged. A failed
+            // comment does not undo a successful merge.
+            stage = 'posting the verdict';
+            try {
+              await comment(prNumber, commentBody(headSha, parsed));
+            } catch (e) {
+              warn(`merged #${prNumber} but could not post the verdict comment: ${e.message}`);
+            }
+            info(`merged #${prNumber} at ${headSha.slice(0, 12)} (rebase)`);
+          })().catch(async (e) => {
+            const cause = e && e.cause && (e.cause.code || e.cause.message)
+              ? ` (${e.cause.code || e.cause.message})`
+              : '';
+            warn(`approval failed while ${stage}: ${e.message}${cause}`);
+            // An unexpected failure must not leave an approved pull request
+            // silently unmerged: hand it to the human owner when we know which
+            // pull request it was.
+            if (current.number) {
+              try {
+                await escalate(current.number, current.pr, current.head,
+                  `the approver failed while ${stage}: ${String(e.message).slice(0, 300)}`);
+              } catch (second) {
+                warn(`could not report the failure: ${second.message}`);
+              }
+            }
+            process.exit(0);
+          });
+          NODE
+          PATH="$HOME/.cache/ai-approve-opencode/bin:$PATH" node /tmp/ai-approve.js
