@@ -1,11 +1,12 @@
 name: deploy
 
-# Cloudflare Pages: every branch and pull request gets a preview URL
+# Cloudflare Pages: pull requests deploy a preview URL
 # (<branch>.<project>.pages.dev); pushes to main update the production URL.
 # The pull_request run also keeps one comment with the preview URL, updated in
-# place on every push as Brock [bot]; the push run only refreshes the branch
-# preview. Keep Cloudflare Access enabled on the preview domain so previews stay
-# private.
+# place on every push as Brock [bot]. The push trigger is limited to main so a
+# push to an open PR branch runs only the pull_request job instead of deploying
+# the same preview twice. Keep Cloudflare Access enabled on the preview domain so
+# previews stay private.
 #
 # Works with npm, pnpm and yarn (uses the pnpm version pinned in packageManager
 # when present), builds into dist/ or build/, runs the check/test scripts when
@@ -14,8 +15,9 @@ name: deploy
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
+    types: [opened, synchronize, reopened]
 
 jobs:
   deploy:
