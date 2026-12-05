@@ -17,14 +17,21 @@ name: ai-review
 # .forgejo/workflows/ai-review.yml. Edit the canonical copy, never a generated
 # one; this file is kept identical to it.
 #
-# A large pull request is reviewed in batches of files (40k chars each) in
-# parallel, so one long model call cannot stall the whole review. Each batch
-# tries GLM first and falls back to a faster model when the call times out or
-# fails. A wall-clock deadline bounds the review: when it expires, the batches
-# that finished are posted, the unreviewed files are listed, and the pull
-# request is handed to the human owner (never approved). If every batch fails,
-# the job posts a comment, applies the `needs-human` label and fails the run; it
-# can be re-run with workflow_dispatch.
+# Bugsy reviews with GLM-5.3 at the low reasoning-effort variant
+# (`glm-5.3#low`). Latency on these reviews is set by reasoning effort, not by
+# diff size: measured on this repository's pull requests, the default effort
+# needed 2-5 minutes per call while `#low` answers the same prompts in 15-30s,
+# so the low variant is what keeps a normal review under a minute and inside
+# the budgets below. A large pull request is still reviewed in batches of files
+# (40k chars each) in parallel, but batching only bounds a very large diff; it
+# is not the latency control. Each batch tries GLM first and falls back to an
+# independent second model at the same low effort when the call times out or
+# fails. A
+# wall-clock deadline bounds the review: when it expires, the batches that
+# finished are posted, the unreviewed files are listed, and the pull request is
+# handed to the human owner (never approved). If every batch fails, the job
+# posts a comment, applies the `needs-human` label and fails the run; it can be
+# re-run with workflow_dispatch.
 #
 # The job needs two organization-level Actions secrets:
 #   AI_LLM_API_KEY  OpenCode Go API token used by the model
@@ -43,8 +50,8 @@ on:
         description: Pull request number to review
         required: true
 
-# One run per pull request: retries stretch a run to several minutes, and
-# consecutive pushes would otherwise race on the round count and the labels.
+# One run per pull request: retries can still stretch a run to a few minutes,
+# and consecutive pushes would otherwise race on the round count and the labels.
 concurrency:
   group: ai-review-${{ github.event.pull_request.number || github.event.inputs.pr_number || github.ref }}
   cancel-in-progress: true
@@ -52,13 +59,13 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
     env:
       FORGEJO_API_URL: ${{ github.server_url }}/api/v1
       AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
       AI_REVIEW_DISPATCH_PR: ${{ github.event.inputs.pr_number }}
-      AI_REVIEW_MODEL: opencode-go/glm-5.3
-      AI_REVIEW_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash
+      AI_REVIEW_MODEL: opencode-go/glm-5.3#low
+      AI_REVIEW_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash#low
       OPENCODE_VERSION: "2.4.2"
       OPENCODE_API_KEY: ${{ secrets.AI_LLM_API_KEY }}
       AI_REVIEW_TOKEN: ${{ secrets.AI_REVIEW_TOKEN }}
@@ -96,33 +103,38 @@ jobs:
           const os = require('node:os');
           const path = require('node:path');
 
-          const MODEL = process.env.AI_REVIEW_MODEL || 'opencode-go/glm-5.3';
-          const FALLBACK_MODEL = process.env.AI_REVIEW_FALLBACK_MODEL || 'opencode-go/deepseek-v4.1-flash';
+          const MODEL = process.env.AI_REVIEW_MODEL || 'opencode-go/glm-5.3#low';
+          const FALLBACK_MODEL = process.env.AI_REVIEW_FALLBACK_MODEL || 'opencode-go/deepseek-v4.1-flash#low';
           const TOKEN = process.env.AI_REVIEW_TOKEN || '';
           const LLM_KEY = process.env.OPENCODE_API_KEY || '';
           const REPO = process.env.FORGEJO_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
           const SHA = process.env.FORGEJO_SHA || process.env.GITHUB_SHA || '';
           const MAX_DIFF_CHARS = 120000;
-          // A batch is reviewed by one model call, so its size bounds the call
-          // latency. Files are never split unless one file alone is larger.
+          // Batching bounds only a very large diff: at the low reasoning effort
+          // a full 40k batch still answers in ~15-30s, so the split exists to
+          // keep one oversized diff from monopolising a single call.
           const BATCH_MAX_CHARS = 40000;
           const MAX_COMMENTS = 12;
           const BATCH_MAX_COMMENTS = 8;
           const CONCURRENCY = 3;
-          // A batch gets generous time on the primary model and a shorter call
-          // on the faster fallback; both scale with the batch size so a single
-          // oversized file still gets room.
-          const PRIMARY_TIMEOUT_MS = 240000;
-          const PRIMARY_TIMEOUT_PER_KCHAR_MS = 1000;
-          const PRIMARY_TIMEOUT_MAX_MS = 480000;
-          const FALLBACK_TIMEOUT_MS = 180000;
-          const FALLBACK_TIMEOUT_PER_KCHAR_MS = 500;
-          const FALLBACK_TIMEOUT_MAX_MS = 300000;
-          const MIN_ATTEMPT_MS = 60000;
+          // The low-effort variants answer a batch in ~15-30s (the GLM primary)
+          // or ~70s (the deepseek fallback) when healthy. The primary budget is
+          // roughly five times its measured latency, and the fallback gets a
+          // second, independent attempt with about 1.8x headroom. Both scale
+          // with the batch size, and the two caps are chosen so primary plus
+          // fallback always fit inside the five-minute deadline (150s + 135s),
+          // even for a pathological single line that exceeds the 40k split.
+          const PRIMARY_TIMEOUT_MS = 90000;
+          const PRIMARY_TIMEOUT_PER_KCHAR_MS = 1500;
+          const PRIMARY_TIMEOUT_MAX_MS = 150000;
+          const FALLBACK_TIMEOUT_MS = 45000;
+          const FALLBACK_TIMEOUT_PER_KCHAR_MS = 2500;
+          const FALLBACK_TIMEOUT_MAX_MS = 135000;
+          const MIN_ATTEMPT_MS = 30000;
           // The whole review is bounded by a deadline measured from script
           // start, well inside the job timeout. When it expires, what finished
           // is posted and the rest is handed to the human owner.
-          const MODEL_DEADLINE_MS = 28 * 60 * 1000;
+          const MODEL_DEADLINE_MS = 5 * 60 * 1000;
           const REVIEW_STARTED_AT = Date.now();
           // Red iterates on at most three blocking rounds; an approving review
           // ends the cycle, and once the budget is spent a human takes over.
@@ -550,9 +562,10 @@ jobs:
             });
           }
 
-          // One model attempt on the primary model, then one on the faster
-          // fallback. A timed-out or unusable attempt is retried with the
-          // fallback, not with the same model and the same doomed budget.
+          // One model attempt on the primary model, then one on the
+          // independent fallback. A timed-out or unusable attempt is retried
+          // with the fallback, not with the same model and the same doomed
+          // budget.
           async function reviewBatch(batch, { index, count, pr, agentsMd, round, priorText, deadline }) {
             const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-review-')), 'prompt.md');
             fs.writeFileSync(promptPath, buildPrompt(pr, agentsMd, batch.text, {
