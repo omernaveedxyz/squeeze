@@ -41,13 +41,18 @@ name: ai-approve
 # workflow stays repository-agnostic.
 #
 # A crash is an escalation, never a silent stall. The 60-minute timeout covers
-# the worst case (15 min review wait + 10 min status wait + three 420 s model
-# attempts and retry delays) plus API retry slack.
+# the worst case (15 min review wait + 10 min status wait + a 15 min model
+# budget with a primary and a fallback attempt) plus API retry slack.
 #
-# This file is the canonical template. The reconcile timer on the Forgejo host
-# copies it into every repository of the organization as
-# .forgejo/workflows/ai-approve.yml, and the ansible playbook seeds it into the
-# template repositories. Edit it here, never in the generated repositories.
+# The model call follows the reviewer's budget policy: a generous attempt on
+# GLM-5.3, then a shorter attempt on the faster fallback model when the first
+# call times out or returns unusable output, all inside one deadline.
+#
+# The canonical copy lives in services/forgejo/templates/workflows/ai-approve.yml
+# of the homelab repository. The Ansible playbook deploys it to the Forgejo host
+# and the reconcile timer copies it into every repository of the organization as
+# .forgejo/workflows/ai-approve.yml. Edit the canonical copy, never a generated
+# one; this file is kept identical to it.
 
 on:
   pull_request_target:
@@ -80,6 +85,7 @@ jobs:
       AI_APPROVER_EVENT: ${{ github.event.action || github.event_name }}
       AI_APPROVER_LABEL: ${{ github.event.label.name }}
       AI_APPROVER_MODEL: opencode-go/glm-5.3
+      AI_APPROVER_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash
       AI_APPROVER_REVIEWER: bugsy
       AI_APPROVER_BOTS: red,bill
       OPENCODE_VERSION: "2.4.2"
@@ -155,10 +161,19 @@ jobs:
           // Give a just-triggered workflow a moment to publish its first
           // status; after that, zero statuses means "unverified", not "pass".
           const CHECKS_GRACE_MS = 60000;
-          const ATTEMPTS = 3;
-          const ATTEMPT_TIMEOUT_MS = 300000;
-          const ATTEMPT_TIMEOUT_MAX_MS = 420000;
-          const RETRY_DELAYS_MS = [15000, 30000];
+          // A generous primary attempt, then one shorter attempt on the faster
+          // fallback model, bounded by a single deadline. Retrying a timeout on
+          // the same model with the same budget cannot help; the fallback can.
+          const PRIMARY_MODEL = MODEL;
+          const FALLBACK_MODEL = process.env.AI_APPROVER_FALLBACK_MODEL || 'opencode-go/deepseek-v4.1-flash';
+          const PRIMARY_TIMEOUT_MS = 300000;
+          const PRIMARY_TIMEOUT_PER_KCHAR_MS = 1000;
+          const PRIMARY_TIMEOUT_MAX_MS = 600000;
+          const FALLBACK_TIMEOUT_MS = 240000;
+          const FALLBACK_TIMEOUT_PER_KCHAR_MS = 500;
+          const FALLBACK_TIMEOUT_MAX_MS = 360000;
+          const MIN_ATTEMPT_MS = 60000;
+          const MODEL_BUDGET_MS = 15 * 60 * 1000;
           const APPROVAL_LABELS = ['ready-for-review', 'bugsy:approved'];
           const LABEL_HUMAN = 'needs-human';
           const SKIP_FILE = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|\.DS_Store)$|(^|\/)(dist|build|node_modules|vendor)\/|\.min\.(js|css)$/;
@@ -815,21 +830,37 @@ jobs:
             const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-approve-')), 'prompt.md');
             fs.writeFileSync(promptPath, prompt, 'utf8');
             info(`asking ${MODEL} to judge ${files.length} file(s) (${used} chars of diff)`);
-            const attemptTimeoutMs = Math.min(ATTEMPT_TIMEOUT_MAX_MS, ATTEMPT_TIMEOUT_MS + Math.floor(used / 1000) * 1000);
+            const deadline = Date.now() + MODEL_BUDGET_MS;
+            const attempts = [
+              { model: PRIMARY_MODEL, timeout: Math.min(PRIMARY_TIMEOUT_MAX_MS, PRIMARY_TIMEOUT_MS + Math.ceil(used / 1000) * PRIMARY_TIMEOUT_PER_KCHAR_MS) },
+              { model: FALLBACK_MODEL, timeout: Math.min(FALLBACK_TIMEOUT_MAX_MS, FALLBACK_TIMEOUT_MS + Math.ceil(used / 1000) * FALLBACK_TIMEOUT_PER_KCHAR_MS) },
+            ];
             let parsed = null;
             let elapsed = 0;
-            let failure = 'no attempt';
-            for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+            const failures = [];
+            for (const attempt of attempts) {
+              const remaining = deadline - Date.now();
+              if (remaining < MIN_ATTEMPT_MS) {
+                failures.push('no time left before the model deadline');
+                break;
+              }
+              const timeoutMs = Math.min(attempt.timeout, remaining);
               const started = Date.now();
+              info(`model attempt ${failures.length + 1}/${attempts.length} with ${attempt.model} (up to ${Math.round(timeoutMs / 1000)}s)`);
               const run = spawnSync('opencode', [
-                'run', '--standalone', '--format', 'json', '-m', MODEL,
+                'run', '--standalone', '--format', 'json', '-m', attempt.model,
                 '--file', promptPath,
                 'Judge the attached pull request and reply with the requested JSON only.',
-              ], { encoding: 'utf8', timeout: attemptTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
+              ], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
               elapsed = Math.round((Date.now() - started) / 1000);
               if (run.error || run.status !== 0) {
-                failure = (run.error && run.error.message) || `exit ${run.status}`;
-                warn(`model attempt ${attempt}/${ATTEMPTS} failed after ${elapsed}s (${failure})`);
+                const reason = run.error
+                  ? (run.error.code === 'ETIMEDOUT' || run.signal === 'SIGKILL'
+                      ? `timed out after ${elapsed}s`
+                      : run.error.message)
+                  : `exit ${run.status}`;
+                failures.push(`${attempt.model}: ${reason}`);
+                warn(`model attempt ${failures.length}/${attempts.length} failed with ${attempt.model} after ${elapsed}s (${reason})`);
                 if (run.stderr) console.error(run.stderr.split('\n').slice(-8).join('\n'));
               } else {
                 const answer = extractModelText(run.stdout || '');
@@ -837,22 +868,17 @@ jobs:
                 if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
                     && (candidate.verdict === 'merge' || candidate.verdict === 'escalate')) {
                   parsed = candidate;
-                  info(`model call finished in ${elapsed}s (attempt ${attempt}/${ATTEMPTS}): ${candidate.verdict}`);
+                  info(`model call finished in ${elapsed}s (${attempt.model}): ${candidate.verdict}`);
                   break;
                 }
-                failure = 'the response was not a usable verdict';
-                warn(`model attempt ${attempt}/${ATTEMPTS} returned no usable verdict after ${elapsed}s`);
+                failures.push(`${attempt.model}: unusable verdict`);
+                warn(`model attempt ${failures.length}/${attempts.length} returned no usable verdict with ${attempt.model} after ${elapsed}s`);
                 console.error(`[ai-approve] model output: ${String(answer).slice(0, 800)}`);
-              }
-              if (attempt < ATTEMPTS) {
-                const delayMs = RETRY_DELAYS_MS[attempt - 1] || RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
-                info(`retrying the model call in ${Math.round(delayMs / 1000)}s`);
-                await sleep(delayMs);
               }
             }
             if (!parsed) {
               await escalate(prNumber, pr, headSha,
-                `the model could not produce a verdict (${ATTEMPTS} attempts, the last one after ${elapsed}s: ${failure})`);
+                `the model could not produce a verdict (${attempts.length} attempt(s); ${failures.join('; ')}).`);
               return;
             }
 
