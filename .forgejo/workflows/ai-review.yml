@@ -11,6 +11,15 @@ name: ai-review
 # blocking findings the bot stops requesting changes and applies `needs-human`
 # so a human takes over.
 #
+# The trigger is `pull_request_target`, not `pull_request`: the review is always
+# produced by the canonical workflow from the default branch, so a pull request
+# that edits this file cannot rewrite the review that judges it. That is safe
+# because the job never checks the head out: it reads the diff, the repository
+# conventions and the pull request through the API. A pull request that changes
+# this trigger cannot be reviewed by the new trigger (the `pull_request` event
+# uses the head definition, and `pull_request_target` uses the default-branch
+# one), so land such a change with a manual review or a `workflow_dispatch` run.
+#
 # The canonical copy lives in services/forgejo/templates/workflows/ai-review.yml
 # of the homelab repository. The Ansible playbook deploys it to the Forgejo host
 # and the reconcile timer copies it into every repository of the organization as
@@ -39,7 +48,7 @@ name: ai-review
 # Without them the job logs a warning and exits successfully.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened]
   # Manual re-run for a review that failed (the failure path labels the pull
   # request `needs-human`). The number is required so the run joins the pull
@@ -49,6 +58,7 @@ on:
       pr_number:
         description: Pull request number to review
         required: true
+        type: string
 
 # One run per pull request: retries can still stretch a run to a few minutes,
 # and consecutive pushes would otherwise race on the round count and the labels.
@@ -58,12 +68,15 @@ concurrency:
 
 jobs:
   review:
+    # `pull_request_target` only stays safe because this job never checks the
+    # pull request out: the diff, the conventions and the comments all come from
+    # the API. Do not add an `actions/checkout` of the head ref here.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       FORGEJO_API_URL: ${{ github.server_url }}/api/v1
       AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
-      AI_REVIEW_DISPATCH_PR: ${{ github.event.inputs.pr_number }}
+      AI_REVIEW_DISPATCH_PR: ${{ inputs.pr_number || github.event.inputs.pr_number }}
       AI_REVIEW_MODEL: opencode-go/glm-5.3#low
       AI_REVIEW_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash#low
       OPENCODE_VERSION: "2.4.2"
@@ -739,6 +752,8 @@ jobs:
 
             let agentsMd = '';
             stage = 'reading the repository conventions';
+            // The conventions come from the base ref, never the head: a pull
+            // request must not be able to steer the review that judges it.
             try {
               const file = await api(`/repos/${REPO}/contents/AGENTS.md?ref=${encodeURIComponent(pr.base.ref)}`);
               if (file && file.content) agentsMd = Buffer.from(file.content, 'base64').toString('utf8');
@@ -772,27 +787,40 @@ jobs:
             info(`reviewing ${blocks.length} file(s) in ${batches.length} batch(es) (${used} chars of diff)`);
             stage = 'calling the model';
             const deadline = REVIEW_STARTED_AT + MODEL_DEADLINE_MS;
-            const results = await runPool(
-              batches.map((batch, index) => () => reviewBatch(batch, {
-                index: index + 1,
-                count: batches.length,
-                pr,
-                agentsMd,
-                round,
-                priorText,
-                deadline,
-              })),
-              CONCURRENCY,
+            const reviewTasks = batches.map((batch, index) => () => reviewBatch(batch, {
+              index: index + 1,
+              count: batches.length,
+              pr,
+              agentsMd,
+              round,
+              priorText,
+              deadline,
+            }));
+            const tally = (results) => {
+              const parsed = [];
+              const failed = [];
+              results.forEach((result, index) => {
+                if (result && result.ok) {
+                  parsed.push({ index: index + 1, batch: batches[index], parsed: result.parsed, model: result.model, elapsed: result.elapsed });
+                } else {
+                  failed.push({ index: index + 1, batch: batches[index], failures: (result && result.failures) || ['unknown failure'] });
+                }
+              });
+              return { parsed, failed };
+            };
+            let { parsed: parsedBatches, failed: failedBatches } = tally(
+              await runPool(reviewTasks, CONCURRENCY),
             );
-            const parsedBatches = [];
-            const failedBatches = [];
-            results.forEach((result, index) => {
-              if (result && result.ok) {
-                parsedBatches.push({ index: index + 1, batch: batches[index], parsed: result.parsed, model: result.model, elapsed: result.elapsed });
-              } else {
-                failedBatches.push({ index: index + 1, batch: batches[index], failures: (result && result.failures) || ['unknown failure'] });
-              }
-            });
+            // One provider hiccup used to hand the pull request to a human after
+            // a single pass. Retry the whole pool once while the deadline
+            // allows, so a transient failure does not force a manual re-run.
+            if (!parsedBatches.length && deadline - Date.now() >= MIN_ATTEMPT_MS) {
+              info(`no batch completed; retrying all ${batches.length} batch(es) once`);
+              stage = 'retrying the model';
+              ({ parsed: parsedBatches, failed: failedBatches } = tally(
+                await runPool(reviewTasks, CONCURRENCY),
+              ));
+            }
             for (const entry of parsedBatches) info(`batch ${entry.index}/${batches.length} reviewed with ${entry.model} in ${entry.elapsed}s`);
             for (const entry of failedBatches) warn(`batch ${entry.index}/${batches.length} failed: ${entry.failures.join('; ')}`);
             if (!parsedBatches.length) {
