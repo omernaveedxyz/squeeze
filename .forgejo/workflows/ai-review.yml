@@ -11,16 +11,20 @@ name: ai-review
 # blocking findings the bot stops requesting changes and applies `needs-human`
 # so a human takes over.
 #
-# This file is the canonical template. The reconcile timer on the Forgejo host
-# copies it into every repository of the organization as
-# .forgejo/workflows/ai-review.yml, and the ansible playbook seeds it into the
-# template repositories. Edit it here, never in the generated repositories.
+# The canonical copy lives in services/forgejo/templates/workflows/ai-review.yml
+# of the homelab repository. The Ansible playbook deploys it to the Forgejo host
+# and the reconcile timer copies it into every repository of the organization as
+# .forgejo/workflows/ai-review.yml. Edit the canonical copy, never a generated
+# one; this file is kept identical to it.
 #
-# The model call is retried up to three times, because the CLI sometimes gives
-# up mid-stream on a long generation (exit 1 after a few minutes) or ends with
-# unusable output. If every attempt fails, the job posts a comment, applies the
-# `needs-human` label and fails the run instead of exiting silently; it can be
-# re-run with workflow_dispatch.
+# A large pull request is reviewed in batches of files (40k chars each) in
+# parallel, so one long model call cannot stall the whole review. Each batch
+# tries GLM first and falls back to a faster model when the call times out or
+# fails. A wall-clock deadline bounds the review: when it expires, the batches
+# that finished are posted, the unreviewed files are listed, and the pull
+# request is handed to the human owner (never approved). If every batch fails,
+# the job posts a comment, applies the `needs-human` label and fails the run; it
+# can be re-run with workflow_dispatch.
 #
 # The job needs two organization-level Actions secrets:
 #   AI_LLM_API_KEY  OpenCode Go API token used by the model
@@ -48,12 +52,13 @@ concurrency:
 jobs:
   review:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       FORGEJO_API_URL: ${{ github.server_url }}/api/v1
       AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
       AI_REVIEW_DISPATCH_PR: ${{ github.event.inputs.pr_number }}
       AI_REVIEW_MODEL: opencode-go/glm-5.3
+      AI_REVIEW_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash
       OPENCODE_VERSION: "2.4.2"
       OPENCODE_API_KEY: ${{ secrets.AI_LLM_API_KEY }}
       AI_REVIEW_TOKEN: ${{ secrets.AI_REVIEW_TOKEN }}
@@ -86,27 +91,39 @@ jobs:
           cat > /tmp/ai-review.js <<'NODE'
           'use strict';
 
-          const { spawnSync } = require('node:child_process');
+          const { spawn } = require('node:child_process');
           const fs = require('node:fs');
           const os = require('node:os');
           const path = require('node:path');
 
           const MODEL = process.env.AI_REVIEW_MODEL || 'opencode-go/glm-5.3';
+          const FALLBACK_MODEL = process.env.AI_REVIEW_FALLBACK_MODEL || 'opencode-go/deepseek-v4.1-flash';
           const TOKEN = process.env.AI_REVIEW_TOKEN || '';
           const LLM_KEY = process.env.OPENCODE_API_KEY || '';
           const REPO = process.env.FORGEJO_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
           const SHA = process.env.FORGEJO_SHA || process.env.GITHUB_SHA || '';
           const MAX_DIFF_CHARS = 120000;
+          // A batch is reviewed by one model call, so its size bounds the call
+          // latency. Files are never split unless one file alone is larger.
+          const BATCH_MAX_CHARS = 40000;
           const MAX_COMMENTS = 12;
-          // The CLI can give up mid-stream on a long generation (exit 1 after a
-          // few minutes). Retry those transient failures, including an exit 0
-          // with unusable output. The per-attempt cap scales with the diff
-          // (300-420s): a large review gets more time, while three attempts
-          // plus backoff still fit the job budget.
-          const ATTEMPTS = 3;
-          const ATTEMPT_TIMEOUT_MS = 300000;
-          const ATTEMPT_TIMEOUT_MAX_MS = 420000;
-          const RETRY_DELAYS_MS = [15000, 30000];
+          const BATCH_MAX_COMMENTS = 8;
+          const CONCURRENCY = 3;
+          // A batch gets generous time on the primary model and a shorter call
+          // on the faster fallback; both scale with the batch size so a single
+          // oversized file still gets room.
+          const PRIMARY_TIMEOUT_MS = 240000;
+          const PRIMARY_TIMEOUT_PER_KCHAR_MS = 1000;
+          const PRIMARY_TIMEOUT_MAX_MS = 480000;
+          const FALLBACK_TIMEOUT_MS = 180000;
+          const FALLBACK_TIMEOUT_PER_KCHAR_MS = 500;
+          const FALLBACK_TIMEOUT_MAX_MS = 300000;
+          const MIN_ATTEMPT_MS = 60000;
+          // The whole review is bounded by a deadline measured from script
+          // start, well inside the job timeout. When it expires, what finished
+          // is posted and the rest is handed to the human owner.
+          const MODEL_DEADLINE_MS = 28 * 60 * 1000;
+          const REVIEW_STARTED_AT = Date.now();
           // Red iterates on at most three blocking rounds; an approving review
           // ends the cycle, and once the budget is spent a human takes over.
           const MAX_REVIEW_ROUNDS = 3;
@@ -295,6 +312,8 @@ jobs:
             const stats = `${pr.changed_files || 0} file(s), +${pr.additions || 0} -${pr.deletions || 0}`;
             const round = context && context.round ? context.round : 1;
             const priorText = (context && context.priorText) || '';
+            const batch = context && context.batch;
+            const multi = Boolean(batch && batch.count > 1);
             const lines = [
               'You are Bugsy, an experienced senior software engineer reviewing a pull request',
               'in a private homelab project. You do not need any tools: the pull request and its',
@@ -308,8 +327,16 @@ jobs:
               '- Respect the repository conventions in AGENTS.md when judging the changes.',
               '- Inline comments must reference a line that appears in the annotated diff, using the',
               '  new-file line number printed on the left of the line.',
-              `- Return at most ${MAX_COMMENTS} inline comments, most important first.`,
+              `- Return at most ${multi ? BATCH_MAX_COMMENTS : MAX_COMMENTS} inline comments, most important first.`,
             ];
+            if (multi) {
+              lines.push(
+                '',
+                `This is batch ${batch.index} of ${batch.count} of the review. Only the files in this`,
+                'batch are included below; the other batches are reviewed separately. Comment only on',
+                'lines that appear in this batch.',
+              );
+            }
             if (round > 1) {
               lines.push(
                 '',
@@ -346,6 +373,9 @@ jobs:
             );
             if (priorText) {
               lines.push('', '--- Earlier findings (oldest first) ---', priorText);
+              if (multi) {
+                lines.push('', 'Only re-check the earlier findings that concern a file in this batch; ignore the rest.');
+              }
             }
             return lines.join('\n');
           }
@@ -396,10 +426,10 @@ jobs:
             return clean;
           }
 
-          async function reportModelFailure(prNumber, attempts, elapsed, reason) {
+          async function reportModelFailure(prNumber, summary) {
             const note = [
               '**Bugsy [bot]** could not complete the automated review of this pull request:',
-              `every model attempt failed (${attempts} attempt(s), the last one after ${elapsed}s: ${reason}).`,
+              summary,
               '',
               'This is usually a transient model-provider failure. Re-run the `ai-review` workflow',
               'on this pull request, or push a new commit to retry.',
@@ -416,9 +446,177 @@ jobs:
             await setVerdictLabels(prNumber, 'needs-human', true);
           }
 
+          // An unexpected failure (an API error before the model ran, a parse
+          // bug) used to exit 0 silently, leaving the pull request with no
+          // verdict at all. Report it the same way a model failure is reported.
+          async function reportCrash(prNumber, stage, message, cause) {
+            const note = [
+              '**Bugsy [bot]** could not complete the automated review of this pull request:',
+              `the review failed while ${stage}: ${String(message).slice(0, 300)}${cause || ''}.`,
+              '',
+              'This is usually a transient failure. Re-run the `ai-review` workflow on this pull',
+              'request, or push a new commit to retry.',
+            ].join('\n');
+            try {
+              await api(`/repos/${REPO}/issues/${prNumber}/comments`, {
+                method: 'POST',
+                body: { body: note },
+              });
+              info('posted the failed-review comment');
+            } catch (e) {
+              warn(`could not post the failed-review comment: ${e.message}`);
+            }
+            await setVerdictLabels(prNumber, 'needs-human', true);
+          }
+
+          function batchTimeout(chars, baseMs, perKcharMs, maxMs) {
+            return Math.min(maxMs, baseMs + Math.ceil(chars / 1000) * perKcharMs);
+          }
+
+          // Group file blocks into batches that one model call can handle. A
+          // file larger than a batch is split on line boundaries (the per-line
+          // new-file numbers stay intact either way).
+          function makeBatches(blocks, maxChars) {
+            const batches = [];
+            let current = { text: '', paths: [], anchors: new Map(), chars: 0 };
+            const flush = () => {
+              if (!current.paths.length) return;
+              batches.push(current);
+              current = { text: '', paths: [], anchors: new Map(), chars: 0 };
+            };
+            for (const block of blocks) {
+              if (block.text.length > maxChars) {
+                flush();
+                const header = `### ${block.path}\n`;
+                const parts = [];
+                let part = '';
+                for (const line of block.lines) {
+                  if (part && header.length + part.length + line.length + 1 > maxChars) {
+                    parts.push(part);
+                    part = '';
+                  }
+                  part += `${line}\n`;
+                }
+                if (part) parts.push(part);
+                parts.forEach((text, index) => {
+                  batches.push({
+                    text: `\n### ${block.path}${parts.length > 1 ? ` (part ${index + 1}/${parts.length})` : ''}\n${text}`,
+                    paths: [block.path],
+                    anchors: new Map([[block.path, block.anchors]]),
+                    chars: text.length,
+                  });
+                });
+                continue;
+              }
+              if (current.chars + block.text.length > maxChars) flush();
+              current.text += block.text;
+              current.paths.push(block.path);
+              current.anchors.set(block.path, block.anchors);
+              current.chars += block.text.length;
+            }
+            flush();
+            return batches;
+          }
+
+          // Async spawn with a hard kill at the timeout: batches run in
+          // parallel, so the synchronous call used before would block them.
+          function runModel(model, promptPath, instruction, timeoutMs) {
+            return new Promise((resolve) => {
+              const started = Date.now();
+              const child = spawn('opencode', [
+                'run', '--standalone', '--format', 'json', '-m', model,
+                '--file', promptPath,
+                instruction,
+              ], { cwd: os.tmpdir(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+              const MAX_BUFFER = 64 * 1024 * 1024;
+              let stdout = '';
+              let stderr = '';
+              let timedOut = false;
+              let settled = false;
+              const timer = setTimeout(() => {
+                timedOut = true;
+                child.kill('SIGKILL');
+              }, Math.max(1000, timeoutMs));
+              const finish = (status, signal, error) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ status, signal, error, timedOut, stdout, stderr, elapsed: Math.round((Date.now() - started) / 1000) });
+              };
+              child.stdout.on('data', (chunk) => { if (stdout.length < MAX_BUFFER) stdout += chunk.toString('utf8'); });
+              child.stderr.on('data', (chunk) => { if (stderr.length < MAX_BUFFER) stderr += chunk.toString('utf8'); });
+              child.on('error', (error) => finish(null, null, error));
+              child.on('close', (code, signal) => finish(code, signal, null));
+            });
+          }
+
+          // One model attempt on the primary model, then one on the faster
+          // fallback. A timed-out or unusable attempt is retried with the
+          // fallback, not with the same model and the same doomed budget.
+          async function reviewBatch(batch, { index, count, pr, agentsMd, round, priorText, deadline }) {
+            const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-review-')), 'prompt.md');
+            fs.writeFileSync(promptPath, buildPrompt(pr, agentsMd, batch.text, {
+              round,
+              priorText,
+              batch: { index, count, paths: batch.paths },
+            }), 'utf8');
+            const attempts = [
+              { model: MODEL, timeout: batchTimeout(batch.chars, PRIMARY_TIMEOUT_MS, PRIMARY_TIMEOUT_PER_KCHAR_MS, PRIMARY_TIMEOUT_MAX_MS) },
+              { model: FALLBACK_MODEL, timeout: batchTimeout(batch.chars, FALLBACK_TIMEOUT_MS, FALLBACK_TIMEOUT_PER_KCHAR_MS, FALLBACK_TIMEOUT_MAX_MS) },
+            ];
+            const failures = [];
+            for (const attempt of attempts) {
+              const remaining = deadline - Date.now();
+              if (remaining < MIN_ATTEMPT_MS) {
+                failures.push('no time left before the review deadline');
+                break;
+              }
+              const timeoutMs = Math.min(attempt.timeout, remaining);
+              info(`batch ${index}/${count} (${batch.chars} chars) with ${attempt.model} (up to ${Math.round(timeoutMs / 1000)}s)`);
+              const run = await runModel(attempt.model, promptPath,
+                'Review the attached pull request and reply with the requested JSON only.', timeoutMs);
+              if (run.error || run.status !== 0) {
+                const reason = run.timedOut
+                  ? `timed out after ${run.elapsed}s`
+                  : (run.error && run.error.message) || `exit ${run.status}`;
+                failures.push(`${attempt.model}: ${reason}`);
+                warn(`batch ${index}/${count} failed with ${attempt.model} after ${run.elapsed}s (${reason})`);
+                if (run.stderr) console.error(run.stderr.split('\n').slice(-6).join('\n'));
+                continue;
+              }
+              const answer = extractModelText(run.stdout || '');
+              const candidate = extractJson(answer);
+              if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
+                  && typeof candidate.summary === 'string') {
+                return { ok: true, parsed: candidate, model: attempt.model, elapsed: run.elapsed };
+              }
+              failures.push(`${attempt.model}: unusable JSON`);
+              warn(`batch ${index}/${count} returned no usable JSON with ${attempt.model} after ${run.elapsed}s`);
+              console.error(`[ai-review] model output: ${String(answer).slice(0, 800)}`);
+            }
+            return { ok: false, failures };
+          }
+
+          // Run the batch tasks with bounded concurrency, preserving order.
+          async function runPool(tasks, limit) {
+            const results = new Array(tasks.length);
+            let next = 0;
+            const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+              while (true) {
+                const index = next++;
+                if (index >= tasks.length) return;
+                results[index] = await tasks[index]();
+              }
+            });
+            await Promise.all(workers);
+            return results;
+          }
+
+          let prNumber = null;
+
           (async () => {
             stage = 'resolving the pull request number';
-            const prNumber = await resolvePullNumber();
+            prNumber = await resolvePullNumber();
             stage = 'loading the pull request';
             const pr = await api(`/repos/${REPO}/pulls/${prNumber}`);
             if (pr.draft) { info(`pull request #${prNumber} is a draft; not reviewing`); return; }
@@ -461,13 +659,16 @@ jobs:
                 warn(`could not read the current labels: ${e.message}`);
               }
               const names = new Set((Array.isArray(currentLabels) ? currentLabels : []).map((label) => String(label.name || '')));
-              // Never downgrade an over-budget handoff back to changes-requested:
-              // a reopened event or a manual re-run on the same head must not
-              // re-arm the loop past the budget.
-              const expected = blockingPosted
-                ? (names.has('needs-human') ? 'needs-human' : 'bugsy:changes-requested')
-                : 'bugsy:approved';
-              const reconciled = await setVerdictLabels(prNumber, expected, blockingPosted);
+              const incompletePosted = typeof posted.body === 'string' && posted.body.includes('<!-- ai-review:incomplete -->');
+              // Never downgrade an over-budget handoff or an incomplete review
+              // back to changes-requested/approved: a reopened event or a manual
+              // re-run on the same head must not re-arm the loop past it.
+              const expected = incompletePosted
+                ? 'needs-human'
+                : blockingPosted
+                  ? (names.has('needs-human') ? 'needs-human' : 'bugsy:changes-requested')
+                  : 'bugsy:approved';
+              const reconciled = await setVerdictLabels(prNumber, expected, expected !== 'bugsy:approved');
               info(`pull request #${prNumber} at ${headSha.slice(0, 12)} was already reviewed; labels ${reconciled ? 'reconciled' : 'could not be reconciled'}`);
               if (!reconciled) process.exit(1);
               return;
@@ -534,120 +735,147 @@ jobs:
             if (agentsMd.length > 12000) agentsMd = agentsMd.slice(0, 12000) + '\n[truncated]';
 
             const files = annotateDiff(diff);
-            const included = [];
             const skippedForSize = [];
+            const blocks = [];
             let used = 0;
-            const anchorsByPath = new Map();
             for (const f of files) {
               if (SKIP_FILE.test(f.path)) { skippedForSize.push(f.path); continue; }
-              const block = `\n### ${f.path}\n${f.lines.join('\n')}\n`;
-              if (used + block.length > MAX_DIFF_CHARS) { skippedForSize.push(f.path); continue; }
-              included.push(block);
-              used += block.length;
-              anchorsByPath.set(f.path, f.anchors);
+              const text = `\n### ${f.path}\n${f.lines.join('\n')}\n`;
+              if (used + text.length > MAX_DIFF_CHARS) { skippedForSize.push(f.path); continue; }
+              blocks.push({ path: f.path, lines: f.lines, anchors: f.anchors, text });
+              used += text.length;
             }
-            const notes = [];
+            if (!blocks.length) { info('no reviewable files in the diff; skipping'); return; }
+            const batches = makeBatches(blocks, BATCH_MAX_CHARS);
             if (skippedForSize.length) {
-              notes.push(`[diff trimmed: ${skippedForSize.length} file(s) omitted for size or noise: ${skippedForSize.slice(0, 10).join(', ')}]`);
+              batches[batches.length - 1].text += `\n[diff trimmed: ${skippedForSize.length} file(s) omitted for size or noise: ${skippedForSize.slice(0, 10).join(', ')}]\n`;
             }
-            const diffText = included.join('') + (notes.length ? `\n${notes.join('\n')}\n` : '');
-            if (!included.length) { info('no reviewable files in the diff; skipping'); return; }
 
             let priorText = priorFindings.slice(-30).map((f) =>
               `- [round ${f.round}, ${f.severity}] ${f.path}${f.line ? `:${f.line}` : ''}: ${f.text}`
             ).join('\n');
             if (priorText.length > 8000) priorText = `${priorText.slice(0, 8000)}\n- [truncated]`;
 
-            const promptPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-review-')), 'prompt.md');
-            fs.writeFileSync(promptPath, buildPrompt(pr, agentsMd, diffText, { round, priorText }), 'utf8');
-
-            info(`asking ${MODEL} to review ${files.length} file(s) (${used} chars of diff)`);
+            info(`reviewing ${blocks.length} file(s) in ${batches.length} batch(es) (${used} chars of diff)`);
             stage = 'calling the model';
-            const attemptTimeoutMs = Math.min(ATTEMPT_TIMEOUT_MAX_MS, ATTEMPT_TIMEOUT_MS + Math.floor(used / 1000) * 1000);
-            let parsed = null;
-            let elapsed = 0;
-            let failure = 'no attempt';
-            for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-              const started = Date.now();
-              const run = spawnSync('opencode', [
-                'run', '--standalone', '--format', 'json', '-m', MODEL,
-                '--file', promptPath,
-                'Review the attached pull request and reply with the requested JSON only.',
-              ], { encoding: 'utf8', timeout: attemptTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, cwd: os.tmpdir(), env: process.env });
-              elapsed = Math.round((Date.now() - started) / 1000);
-              if (run.error || run.status !== 0) {
-                failure = (run.error && run.error.message) || `exit ${run.status}`;
-                warn(`model attempt ${attempt}/${ATTEMPTS} failed after ${elapsed}s (${failure})`);
-                if (run.stderr) console.error(run.stderr.split('\n').slice(-8).join('\n'));
+            const deadline = REVIEW_STARTED_AT + MODEL_DEADLINE_MS;
+            const results = await runPool(
+              batches.map((batch, index) => () => reviewBatch(batch, {
+                index: index + 1,
+                count: batches.length,
+                pr,
+                agentsMd,
+                round,
+                priorText,
+                deadline,
+              })),
+              CONCURRENCY,
+            );
+            const parsedBatches = [];
+            const failedBatches = [];
+            results.forEach((result, index) => {
+              if (result && result.ok) {
+                parsedBatches.push({ index: index + 1, batch: batches[index], parsed: result.parsed, model: result.model, elapsed: result.elapsed });
               } else {
-                const answer = extractModelText(run.stdout || '');
-                const candidate = extractJson(answer);
-                if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)
-                    && typeof candidate.summary === 'string') {
-                  parsed = candidate;
-                  info(`model call finished in ${elapsed}s (attempt ${attempt}/${ATTEMPTS})`);
-                  break;
-                }
-                failure = 'the response was not usable JSON';
-                warn(`model attempt ${attempt}/${ATTEMPTS} returned no usable JSON after ${elapsed}s`);
-                console.error(`[ai-review] model output: ${String(answer).slice(0, 800)}`);
+                failedBatches.push({ index: index + 1, batch: batches[index], failures: (result && result.failures) || ['unknown failure'] });
               }
-              if (attempt < ATTEMPTS) {
-                const delayMs = RETRY_DELAYS_MS[attempt - 1] || RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
-                info(`retrying the model call in ${Math.round(delayMs / 1000)}s`);
-                await new Promise((resolve) => setTimeout(resolve, delayMs));
-              }
-            }
-            if (!parsed) {
+            });
+            for (const entry of parsedBatches) info(`batch ${entry.index}/${batches.length} reviewed with ${entry.model} in ${entry.elapsed}s`);
+            for (const entry of failedBatches) warn(`batch ${entry.index}/${batches.length} failed: ${entry.failures.join('; ')}`);
+            if (!parsedBatches.length) {
+              const reasons = failedBatches.slice(0, 3)
+                .map((entry) => `batch ${entry.index}: ${entry.failures.join(', ')}`)
+                .join('; ');
               stage = 'reporting the failed review';
-              await reportModelFailure(prNumber, ATTEMPTS, elapsed, failure);
+              await reportModelFailure(prNumber, `every review batch failed (${failedBatches.length} batch(es); ${reasons}).`);
               process.exit(1);
             }
             stage = 'parsing the model response';
 
-            const summary = typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 4000) : '';
             const inline = [];
             const unattached = [];
+            const seen = new Set();
             let dropped = 0;
             let overflow = 0;
             let blocking = 0;
-            const rawComments = Array.isArray(parsed.comments) ? parsed.comments : [];
-            for (const c of rawComments) {
-              if (!c || typeof c.path !== 'string' || !Number.isFinite(Number(c.line)) || typeof c.body !== 'string') continue;
-              if (!c.body.trim()) continue;
-              const severity = ['info', 'warning', 'error'].includes(String(c.severity)) ? String(c.severity) : 'info';
-              const p = c.path.replace(/^\.?\//, '');
-              const anchors = anchorsByPath.get(p);
-              const line = Number(c.line);
-              if (!anchors || !anchors.has(line)) {
-                dropped++;
-                unattached.push({ path: p, line, severity, text: c.body.trim().slice(0, 500) });
+            for (const entry of parsedBatches) {
+              const anchorsByPath = entry.batch.anchors;
+              const rawComments = Array.isArray(entry.parsed.comments) ? entry.parsed.comments : [];
+              for (const c of rawComments) {
+                if (!c || typeof c.path !== 'string' || !Number.isFinite(Number(c.line)) || typeof c.body !== 'string') continue;
+                if (!c.body.trim()) continue;
+                const severity = ['info', 'warning', 'error'].includes(String(c.severity)) ? String(c.severity) : 'info';
+                const p = c.path.replace(/^\.?\//, '');
+                const line = Number(c.line);
+                const key = `${p}:${line}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                const anchors = anchorsByPath.get(p);
+                if (!anchors || !anchors.has(line)) {
+                  dropped++;
+                  unattached.push({ path: p, line, severity, text: c.body.trim().slice(0, 500) });
+                  if (severity !== 'info') blocking++;
+                  continue;
+                }
+                // Count every anchorable blocking finding, even beyond the cap,
+                // so the verdict never approves a change the model flagged.
                 if (severity !== 'info') blocking++;
-                continue;
+                if (inline.length >= MAX_COMMENTS) {
+                  overflow++;
+                  unattached.push({ path: p, line, severity, text: c.body.trim().slice(0, 500) });
+                  continue;
+                }
+                inline.push({ path: p, new_position: line, body: `**${severity}** — ${c.body.trim()}` });
               }
-              // Count every anchorable blocking finding, even beyond the cap,
-              // so the verdict never approves a change the model flagged.
-              if (severity !== 'info') blocking++;
-              if (inline.length >= MAX_COMMENTS) {
-                overflow++;
-                unattached.push({ path: p, line, severity, text: c.body.trim().slice(0, 500) });
-                continue;
-              }
-              inline.push({ path: p, new_position: line, body: `**${severity}** — ${c.body.trim()}` });
             }
+            const summaries = parsedBatches
+              .map((entry) => (typeof entry.parsed.summary === 'string' ? entry.parsed.summary.trim() : ''))
+              .filter(Boolean);
+            let summary = '';
+            if (summaries.length === 1) {
+              summary = summaries[0];
+            } else if (summaries.length > 1) {
+              summary = parsedBatches.map((entry) => {
+                const text = typeof entry.parsed.summary === 'string' ? entry.parsed.summary.trim() : '';
+                if (!text) return '';
+                const label = entry.batch.paths.length <= 3
+                  ? entry.batch.paths.join(', ')
+                  : `${entry.batch.paths.slice(0, 3).join(', ')} +${entry.batch.paths.length - 3} more`;
+                return `**${label}:** ${text.slice(0, 900)}`;
+              }).filter(Boolean).join('\n\n');
+            }
+            summary = summary.slice(0, 4000);
             if (dropped) warn(`${dropped} inline comment(s) fell outside the diff and were folded into the body`);
             if (overflow) warn(`${overflow} finding(s) over the ${MAX_COMMENTS}-comment limit were folded into the body`);
 
+            const unreviewed = [];
+            for (const entry of failedBatches) {
+              for (const p of entry.batch.paths) if (!unreviewed.includes(p)) unreviewed.push(p);
+            }
+            const incomplete = unreviewed.length > 0;
             const hasBlocking = blocking > 0;
             const overBudget = round > MAX_REVIEW_ROUNDS;
-            const verdict = hasBlocking && !overBudget
-              ? 'bugsy:changes-requested'
-              : hasBlocking ? 'needs-human' : 'bugsy:approved';
-            const footer = hasBlocking && overBudget
-              ? `_Automated advisory review by **Bugsy [bot]** (round ${round}). It found blocking issues but the ${MAX_REVIEW_ROUNDS}-round review budget is spent, so it is handing this pull request to a human owner._`
-              : `_Automated advisory review by **Bugsy [bot]**, round ${round} of at most ${MAX_REVIEW_ROUNDS}. It never approves or blocks: the approver merges what it can verify, and the human owner merges what the approver escalates._`;
+            const verdict = incomplete
+              ? 'needs-human'
+              : hasBlocking && !overBudget
+                ? 'bugsy:changes-requested'
+                : hasBlocking ? 'needs-human' : 'bugsy:approved';
+            const footer = incomplete
+              ? `_Automated advisory review by **Bugsy [bot]** (round ${round}). ${unreviewed.length} file(s) could not be reviewed (model failures or the review deadline), so it cannot approve this pull request; a human owner must take over._`
+              : hasBlocking && overBudget
+                ? `_Automated advisory review by **Bugsy [bot]** (round ${round}). It found blocking issues but the ${MAX_REVIEW_ROUNDS}-round review budget is spent, so it is handing this pull request to a human owner._`
+                : `_Automated advisory review by **Bugsy [bot]**, round ${round} of at most ${MAX_REVIEW_ROUNDS}. It never approves or blocks: the approver merges what it can verify, and the human owner merges what the approver escalates._`;
 
             const bodyLines = [summary || '_(no summary returned)_', ''];
+            if (incomplete) {
+              bodyLines.push(
+                '> **Incomplete review.** These file(s) were not reviewed:',
+                `> ${unreviewed.slice(0, 20).map((p) => `\`${p}\``).join(', ')}${unreviewed.length > 20 ? `, …and ${unreviewed.length - 20} more` : ''}`,
+                '',
+                '<!-- ai-review:incomplete -->',
+                '',
+              );
+            }
             if (unattached.length) {
               bodyLines.push(
                 `<details><summary>${unattached.length} finding(s) that could not be attached inline</summary>`,
@@ -669,7 +897,7 @@ jobs:
             // `approved` label in front of a blocking review. A failed label
             // write is retried, and the run fails at the end so a later run
             // reconciles the labels through the posted review.
-            const labelled = await setVerdictLabels(prNumber, verdict, hasBlocking);
+            const labelled = await setVerdictLabels(prNumber, verdict, verdict !== 'bugsy:approved');
             if (!labelled) warn('the verdict label could not be applied; the next run will reconcile it');
 
             const payload = { body, event: 'COMMENT', commit_id: headSha, comments: inline };
@@ -687,14 +915,26 @@ jobs:
                 },
               });
             }
-            info(`review posted for #${prNumber} at ${headSha.slice(0, 12)} (round ${round}, ${inline.length} inline, ${unattached.length} unattached, ${verdict})`);
+            info(`review posted for #${prNumber} at ${headSha.slice(0, 12)} (round ${round}, ${inline.length} inline, ${unattached.length} unattached, ${verdict}${incomplete ? `, ${unreviewed.length} file(s) unreviewed` : ''})`);
             if (!labelled) process.exit(1);
-          })().catch((e) => {
+            // An incomplete review is a failed run even though it posted what it
+            // had: the next automatic run must not mistake it for a clean one.
+            if (incomplete) process.exit(1);
+          })().catch(async (e) => {
             const cause = e && e.cause && (e.cause.code || e.cause.message)
               ? ` (${e.cause.code || e.cause.message})`
               : '';
             warn(`review failed while ${stage}: ${e.message}${cause}`);
-            process.exit(0);
+            // Never fail silently: hand the pull request to the human owner and
+            // make the run red so the failure is visible in the Actions list.
+            if (prNumber) {
+              try {
+                await reportCrash(prNumber, stage, e.message, cause);
+              } catch (second) {
+                warn(`could not report the failure: ${second.message}`);
+              }
+            }
+            process.exit(1);
           });
           NODE
           PATH="$HOME/.cache/ai-review-opencode/bin:$PATH" node /tmp/ai-review.js
