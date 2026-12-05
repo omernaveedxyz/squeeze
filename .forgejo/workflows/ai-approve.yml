@@ -45,8 +45,12 @@ name: ai-approve
 # budget with a primary and a fallback attempt) plus API retry slack.
 #
 # The model call follows the reviewer's budget policy: a generous attempt on
-# GLM-5.3, then a shorter attempt on the faster fallback model when the first
-# call times out or returns unusable output, all inside one deadline.
+# Kimi K3.1 Pro, then a shorter attempt on the faster fallback model when the
+# first call times out or returns unusable output, all inside one deadline.
+# Bugsy reviews on GLM-5.3#low with a DeepSeek fallback, so the two gates never
+# share a model in the same tier: the primaries are different families, and if
+# both primaries time out the fallbacks (GLM vs DeepSeek) are different too. The
+# separate API key (AI_APPROVER_LLM_API_KEY) also keeps their quotas independent.
 #
 # The canonical copy lives in services/forgejo/templates/workflows/ai-approve.yml
 # of the homelab repository. The Ansible playbook deploys it to the Forgejo host
@@ -63,6 +67,7 @@ on:
       pr_number:
         description: Pull request number to evaluate
         required: true
+        type: string
 
 # One run per pull request. A newer event (a push, a label) supersedes an older
 # evaluation; the merge step re-validates the head against the database before
@@ -79,13 +84,13 @@ jobs:
     env:
       FORGEJO_API_URL: ${{ github.server_url }}/api/v1
       AI_APPROVER_PR_NUMBER: ${{ github.event.pull_request.number }}
-      AI_APPROVER_DISPATCH_PR: ${{ github.event.inputs.pr_number }}
+      AI_APPROVER_DISPATCH_PR: ${{ inputs.pr_number || github.event.inputs.pr_number }}
       # `github.event_name` is always `pull_request_target`; the activity type
       # is `github.event.action` (empty on a manual dispatch, so fall back).
       AI_APPROVER_EVENT: ${{ github.event.action || github.event_name }}
       AI_APPROVER_LABEL: ${{ github.event.label.name }}
-      AI_APPROVER_MODEL: opencode-go/glm-5.3
-      AI_APPROVER_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash
+      AI_APPROVER_MODEL: opencode-go/kimi-k3.1-pro
+      AI_APPROVER_FALLBACK_MODEL: opencode-go/glm-5.3
       AI_APPROVER_REVIEWER: bugsy
       AI_APPROVER_BOTS: red,bill
       OPENCODE_VERSION: "2.4.2"
@@ -515,24 +520,22 @@ jobs:
               'Decision policy:',
               '- Merge only when you are confident the change is correct, complete and safe to',
               '  land now: the evidence supports it, the change is contained, security and data',
-              '  are protected, the checks cover the risk the change carries, and a revert would',
-              '  be straightforward.',
-              '- Escalate (leave it to the human owner) whenever you cannot determine that',
-              '  merging is safe, and in particular when any of these apply:',
-              '  * destructive or irreversible operations (deletions, migrations, data loss,',
-              '    force-type behaviour, credential or secret rotation);',
-              '  * security-sensitive changes (authentication or authorization, permissions,',
-              '    secret handling, network exposure, input validation, supply chain);',
-              '  * changes to the agent machinery or CI itself (workflows, reconcile, bot tokens,',
-              '    branch protection, this approver);',
-              '  * infrastructure-layer changes (host provisioning, virtual machines, storage,',
-              '    firewalls) in an infrastructure repository;',
-              '  * unresolved disagreement between agents, or a pull request body whose claims',
-              '    are not backed by the evidence (for example "tested" with no test result);',
-              '  * a diff too large or too noisy to judge from the evidence below;',
-              '  * checks that do not cover the risky part of the change.',
-              '- Do not merge to be helpful. An escalation is a correct outcome: the human owner',
-              '  merges what you cannot determine.',
+              '  are protected, and a revert would be straightforward.',
+              '- Escalate (leave it to the human owner) whenever the evidence does not let you',
+              '  determine that merging is safe — for example when:',
+              '  * a destructive or irreversible operation (deletion, migration, force-type',
+              '    behaviour, credential rotation) is proposed without evidence that it is',
+              '    intended, backed up and reversible;',
+              '  * the change contradicts the reviewer, the checks or the pull request itself, or',
+              '    a claim such as "tested" is not backed by a result;',
+              '  * the diff is too large or too noisy to judge from the evidence below;',
+              '  * the evidence (review, checks, comments) is missing or unreadable.',
+              '- This organization merges its own factory, CI and infrastructure through this',
+              '  same pipeline. Do not escalate merely because a change touches workflows, bot',
+              '  tokens, agent instructions, infrastructure or secrets: weigh the specific risk',
+              '  and merge when the evidence supports it. The owner asked for this explicitly.',
+              '- Do not merge to be helpful. An escalation is a correct outcome when the evidence',
+              '  genuinely does not let you determine that the change is safe.',
               '',
               'Respond with ONLY a single JSON object (no markdown fences, no prose around it):',
               '{"verdict":"merge"|"escalate",',
@@ -774,6 +777,17 @@ jobs:
             if (agentsMd.length > 12000) agentsMd = `${agentsMd.slice(0, 12000)}\n[truncated]`;
 
             const files = annotateDiff(diff);
+            // The approver never merges a change to its own definition. That is
+            // the one structural guardrail the evidence-based policy must not
+            // replace: the model prompt is built from PR-controlled text, so a
+            // pull request that rewrites this workflow must go to the human.
+            const APPROVER_DEFINITION = /^((\.forgejo)|(services\/forgejo\/templates))\/workflows\/ai-approve\.yml$/;
+            if (files.some((file) => APPROVER_DEFINITION.test(file.path))) {
+              stage = 'escalating a change to the approver definition';
+              await escalate(prNumber, pr, headSha,
+                'the pull request changes the approver\'s own workflow definition, which only the human owner may land');
+              return;
+            }
             const included = [];
             const skipped = [];
             let used = 0;
