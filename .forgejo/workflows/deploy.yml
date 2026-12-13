@@ -16,6 +16,13 @@ on:
   push:
     branches:
       - main
+    # Reconcile commits (workflow sync, Renovate seeding) are bot bookkeeping,
+    # not a deploy: skip them so a sync pass does not start a job in every
+    # repository and starve real work on the runner.
+    paths-ignore:
+      - '.forgejo/workflows/**'
+      - 'AGENTS.md'
+      - 'renovate.json'
   pull_request:
     types: [opened, synchronize, reopened]
 
