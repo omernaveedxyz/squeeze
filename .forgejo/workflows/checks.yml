@@ -1,0 +1,54 @@
+name: checks
+
+# The repository's own checks on every pull request and push to main. The
+# dependency approver and the human owner both require these to be green before
+# a merge. Reconcile keeps this file in sync in every npm repository; project
+# checks live in package.json scripts (`lint`, `typecheck`, `test`, `build`),
+# not here.
+
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: https://github.com/actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: https://github.com/actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install dependencies
+        if: hashFiles('package.json') != ''
+        run: |
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Lint
+        if: hashFiles('package.json') != ''
+        run: npm run lint --if-present
+
+      - name: Typecheck
+        if: hashFiles('package.json') != ''
+        run: npm run typecheck --if-present
+
+      - name: Test
+        if: hashFiles('package.json') != ''
+        run: npm run test --if-present
+
+      - name: Build
+        if: hashFiles('package.json') != ''
+        run: npm run build --if-present
+
+      - name: No package.json yet
+        if: hashFiles('package.json') == ''
+        run: echo "No package.json yet; nothing to check."
