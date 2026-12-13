@@ -28,6 +28,7 @@ No uploads, no accounts, no server-side processing.
 ```bash
 npm install
 npm run dev
+npm run typecheck
 npm run build
 npm run preview
 ```
