@@ -177,8 +177,13 @@ jobs:
 
           let stage = 'starting';
 
+          // Network blips at job start (several containers starting at once,
+          // image pulls, DNS settling) surface as connect timeouts rather than
+          // slow responses. Reads are safe to retry, so back off and try again
+          // instead of failing a review; writes stay single-attempt so a lost
+          // response cannot post the review twice.
           async function fetchWithRetry(url, options, attempts) {
-            const tries = attempts || 3;
+            const tries = attempts || 5;
             let lastError;
             for (let attempt = 1; attempt <= tries; attempt++) {
               try {
@@ -187,9 +192,12 @@ jobs:
                 lastError = e;
                 const cause = e && e.cause && (e.cause.code || e.cause.message)
                   ? ` (${e.cause.code || e.cause.message})`
-                  : '';
+                  : (e && e.code ? ` (${e.code})` : '');
                 warn(`request to ${url} failed on attempt ${attempt}/${tries}${cause}`);
-                if (attempt < tries) await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+                if (attempt === tries) break;
+                // 1s, 2s, 4s, 8s: about 15s total, enough to ride out a
+                // transient congestion window without hiding a real outage.
+                await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
               }
             }
             throw lastError;
@@ -198,13 +206,13 @@ jobs:
           async function api(route, { method = 'GET', body, raw = false } = {}) {
             const headers = { Authorization: `token ${TOKEN}`, 'Accept-Encoding': 'identity' };
             if (body !== undefined) headers['Content-Type'] = 'application/json';
-            // Retry reads on transient network errors; never retry writes, so a
-            // lost response cannot create a duplicate review.
+            // Retry reads with backoff; never retry writes, so a lost response
+            // cannot create a duplicate review.
             const res = await fetchWithRetry(`${apiBase}${route}`, {
               method,
               headers,
               body: body === undefined ? undefined : JSON.stringify(body),
-            }, method === 'GET' ? 3 : 1);
+            }, method === 'GET' ? 5 : 1);
             if (!res.ok) {
               const text = await res.text().catch(() => '');
               const err = new Error(`${method} ${route} -> HTTP ${res.status} ${text.slice(0, 400)}`);
