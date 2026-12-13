@@ -28,6 +28,12 @@ on:
     - cron: "0 4 * * *" # daily; renovate.json decides when updates are created
   push:
     branches: [main]
+    # A workflow sync does not change dependencies; only a renovate.json or
+    # manifest change warrants a new scan. Keep renovate.json out of the ignore
+    # list so a config change still triggers a run.
+    paths-ignore:
+      - '.forgejo/workflows/**'
+      - 'AGENTS.md'
   pull_request:
     types: [edited]
   workflow_dispatch:
