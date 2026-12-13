@@ -9,6 +9,12 @@ name: checks
 on:
   push:
     branches: [main]
+    # Reconcile syncs workflows and seeds Renovate; those commits do not change
+    # the project, so they must not start a checks job in every repository.
+    paths-ignore:
+      - '.forgejo/workflows/**'
+      - 'AGENTS.md'
+      - 'renovate.json'
   pull_request:
     types: [opened, synchronize, reopened]
 
