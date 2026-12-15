@@ -38,9 +38,16 @@ name: ai-review
 # fails. A
 # wall-clock deadline bounds the review: when it expires, the batches that
 # finished are posted, the unreviewed files are listed, and the pull request is
-# handed to the human owner (never approved). If every batch fails, the job
-# posts a comment, applies the `needs-human` label and fails the run; it can be
-# re-run with workflow_dispatch.
+# handed to the human owner (never approved). A failed run retries itself
+# twice: it re-dispatches this workflow on the same pull request one minute
+# after the first failure and five minutes after the second failure
+# (retry_attempt counts the retries, 0 on the first run). Intermediate failures
+# stay quiet on the pull request — the failed Actions run is the record — and
+# only the last failure posts a comment and applies the `needs-human` label.
+# Retries join the pull request's concurrency group like any other run, so a
+# new push still preempts them, and a dispatched run on a closed pull request
+# skips without reviewing. The dispatch uses Bugsy's token, so Bugsy must have
+# write permission on the repository Actions unit (the `dispatchers` team).
 #
 # The job needs two organization-level Actions secrets:
 #   AI_LLM_API_KEY  OpenCode Go API token used by the model
@@ -59,6 +66,11 @@ on:
         description: Pull request number to review
         required: true
         type: string
+      retry_attempt:
+        description: Retry count for a failed review (0 = first attempt, 1 and 2 = automatic retries)
+        required: false
+        type: string
+        default: "0"
 
 # One run per pull request: retries can still stretch a run to a few minutes,
 # and consecutive pushes would otherwise race on the round count and the labels.
@@ -72,11 +84,14 @@ jobs:
     # pull request out: the diff, the conventions and the comments all come from
     # the API. Do not add an `actions/checkout` of the head ref here.
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # 20 minutes comfortably covers setup, the five-minute review deadline and
+    # the longest retry wait (300 s), so the job is never cancelled mid-sleep.
+    timeout-minutes: 20
     env:
       FORGEJO_API_URL: ${{ github.server_url }}/api/v1
       AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
       AI_REVIEW_DISPATCH_PR: ${{ inputs.pr_number || github.event.inputs.pr_number }}
+      AI_REVIEW_RETRY_ATTEMPT: ${{ inputs.retry_attempt || github.event.inputs.retry_attempt || '0' }}
       AI_REVIEW_MODEL: opencode-go/glm-5.3#low
       AI_REVIEW_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash#low
       OPENCODE_VERSION: "2.4.2"
@@ -153,10 +168,33 @@ jobs:
           // Red iterates on at most three blocking rounds; an approving review
           // ends the cycle, and once the budget is spent a human takes over.
           const MAX_REVIEW_ROUNDS = 3;
+          // A failed run retries itself through workflow_dispatch: one minute
+          // after the first failure, five minutes after the second, and no
+          // more (two retries). Intermediate failures stay quiet on the pull
+          // request; only the final failure posts the comment and label.
+          const RETRY_DELAYS_MS = [60 * 1000, 5 * 60 * 1000];
+          const MAX_RETRY_ATTEMPTS = RETRY_DELAYS_MS.length;
+          const RETRY_ATTEMPT = Math.min(MAX_RETRY_ATTEMPTS,
+            Math.max(0, Number.parseInt(process.env.AI_REVIEW_RETRY_ATTEMPT || '0', 10) || 0));
+          // workflow_dispatch sets AI_REVIEW_DISPATCH_PR; pull_request_target does not.
+          const DISPATCHED_RUN = Boolean(process.env.AI_REVIEW_DISPATCH_PR);
+          // Shared with the fallback step that retries a failure the script
+          // never got to handle (for example the OpenCode download failing):
+          // once a failure is handled here — a retry dispatched, the final
+          // failure reported, or an incomplete review that must not retry —
+          // the marker tells that step to stand down.
+          const FAILURE_MARKER = '/tmp/ai-review-failure-handled';
+          const markFailureHandled = () => {
+            try { fs.writeFileSync(FAILURE_MARKER, '1'); } catch { /* best effort */ }
+          };
 
           const info = (m) => console.log(`[ai-review] ${m}`);
           const warn = (m) => console.error(`[ai-review] warning: ${m}`);
-          const fail = (m) => { console.error(`[ai-review] error: ${m}`); process.exit(1); };
+          // Every call site is a configuration error (no API URL, no repo, or no
+          // pull request number resolvable from the event or API) where neither
+          // a retry nor reporting is possible, so the fallback step can only
+          // stand down.
+          const fail = (m) => { markFailureHandled(); console.error(`[ai-review] error: ${m}`); process.exit(1); };
 
           let apiBase = '';
           for (const candidate of [process.env.FORGEJO_API_URL, process.env.GITHUB_API_URL]) {
@@ -490,6 +528,39 @@ jobs:
             await setVerdictLabels(prNumber, 'needs-human', true);
           }
 
+          // Ask Forgejo to run this workflow again on the same pull request.
+          // The dispatch supplies pr_number so the retry joins the pull
+          // request's concurrency group and a new push still preempts it.
+          // Returns true when the retry was dispatched; false when the retry
+          // budget is spent or the dispatch itself failed, in which case the
+          // caller reports the failure on the pull request.
+          async function scheduleRetry(prNumber, reason) {
+            if (RETRY_ATTEMPT >= MAX_RETRY_ATTEMPTS) return false;
+            const delayMs = RETRY_DELAYS_MS[RETRY_ATTEMPT];
+            const nextAttempt = RETRY_ATTEMPT + 1;
+            info(`attempt ${RETRY_ATTEMPT + 1} failed (${reason}); retry ${nextAttempt}/${MAX_RETRY_ATTEMPTS} in ${Math.round(delayMs / 1000)}s`);
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            let ref = 'main';
+            try {
+              const repo = await api(`/repos/${REPO}`);
+              if (repo && repo.default_branch) ref = repo.default_branch;
+            } catch (e) {
+              warn(`could not read the default branch (${e.message}); dispatching against main`);
+            }
+            try {
+              await api(`/repos/${REPO}/actions/workflows/ai-review.yml/dispatches`, {
+                method: 'POST',
+                body: { ref, inputs: { pr_number: String(prNumber), retry_attempt: String(nextAttempt) } },
+              });
+              info(`dispatched retry ${nextAttempt}/${MAX_RETRY_ATTEMPTS} for #${prNumber} against ${ref}`);
+              markFailureHandled();
+              return true;
+            } catch (e) {
+              warn(`could not dispatch retry ${nextAttempt}/${MAX_RETRY_ATTEMPTS} for #${prNumber}: ${e.message}`);
+              return false;
+            }
+          }
+
           // An unexpected failure (an API error before the model ran, a parse
           // bug) used to exit 0 silently, leaving the pull request with no
           // verdict at all. Report it the same way a model failure is reported.
@@ -665,6 +736,10 @@ jobs:
             prNumber = await resolvePullNumber();
             stage = 'loading the pull request';
             const pr = await api(`/repos/${REPO}/pulls/${prNumber}`);
+            if (DISPATCHED_RUN && pr.state && pr.state !== 'open') {
+              info(`pull request #${prNumber} is ${pr.merged ? 'merged' : pr.state}; skipping the dispatched review`);
+              return;
+            }
             if (pr.draft) { info(`pull request #${prNumber} is a draft; not reviewing`); return; }
             const headSha = pr.head && pr.head.sha ? pr.head.sha : '';
             if (!headSha) { warn('could not determine the pull request head; skipping'); return; }
@@ -867,7 +942,9 @@ jobs:
                 .map((entry) => `batch ${entry.index}: ${entry.failures.join(', ')}`)
                 .join('; ');
               stage = 'reporting the failed review';
+              if (await scheduleRetry(prNumber, 'every review batch failed')) process.exit(1);
               await reportModelFailure(prNumber, `every review batch failed (${failedBatches.length} batch(es); ${reasons}).`);
+              markFailureHandled();
               process.exit(1);
             }
             stage = 'parsing the model response';
@@ -1016,29 +1093,195 @@ jobs:
               if (!confirmed) await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
             }
             if (!confirmed) {
-              warn('the review could not be confirmed after posting; the next event will retry');
+              warn('the review could not be confirmed after posting');
+              if (await scheduleRetry(prNumber, 'the posted review could not be confirmed')) process.exit(1);
+              try {
+                await reportCrash(prNumber, 'verifying the posted review', 'the review could not be confirmed after posting', '');
+              } catch (e) {
+                warn(`could not report the failure: ${e.message}`);
+              }
+              markFailureHandled();
               process.exit(1);
             }
             info(`verified the review receipt for #${prNumber} at ${headSha.slice(0, 12)}`);
-            if (!labelled) process.exit(1);
+            if (!labelled) {
+              if (await scheduleRetry(prNumber, 'the verdict label could not be applied')) process.exit(1);
+              try {
+                await reportCrash(prNumber, 'applying the verdict label', 'the verdict label could not be applied', '');
+              } catch (e) {
+                warn(`could not report the failure: ${e.message}`);
+              }
+              markFailureHandled();
+              process.exit(1);
+            }
             // An incomplete review is a failed run even though it posted what it
             // had: the next automatic run must not mistake it for a clean one.
-            if (incomplete) process.exit(1);
+            // It already carries the needs-human verdict, so retrying it is
+            // pointless and would only re-label the same head.
+            if (incomplete) {
+              markFailureHandled();
+              process.exit(1);
+            }
           })().catch(async (e) => {
             const cause = e && e.cause && (e.cause.code || e.cause.message)
               ? ` (${e.cause.code || e.cause.message})`
               : '';
             warn(`review failed while ${stage}: ${e.message}${cause}`);
-            // Never fail silently: hand the pull request to the human owner and
-            // make the run red so the failure is visible in the Actions list.
+            // A transient failure retries itself twice (quietly) before the
+            // pull request is handed to the human owner; after the last retry
+            // the failure is reported and the run stays red so it is visible
+            // in the Actions list.
             if (prNumber) {
               try {
+                if (await scheduleRetry(prNumber, `review failed while ${stage}`)) process.exit(1);
                 await reportCrash(prNumber, stage, e.message, cause);
+                markFailureHandled();
               } catch (second) {
                 warn(`could not report the failure: ${second.message}`);
               }
             }
+            // Without a resolved pull request number, leave the marker unwritten
+            // so the fallback step can still act on the number from the event.
             process.exit(1);
           });
           NODE
           PATH="$HOME/.cache/ai-review-opencode/bin:$PATH" node /tmp/ai-review.js
+
+      # A failure before the review script could handle it (for example the
+      # OpenCode download timing out) still retries on the same ladder. The
+      # script writes the marker once it has dispatched a retry or reported the
+      # final failure, so the two paths never both retry.
+      - name: Retry a failed review
+        if: failure()
+        run: |
+          set -u
+          if [ -e /tmp/ai-review-failure-handled ]; then
+            echo "the review step already handled this failure"
+            exit 0
+          fi
+          pr="${AI_REVIEW_PR_NUMBER:-${AI_REVIEW_DISPATCH_PR:-}}"
+          case "$pr" in ''|*[!0-9]*) echo "no pull request number; not retrying"; exit 0 ;; esac
+          attempt="${AI_REVIEW_RETRY_ATTEMPT:-0}"
+          case "$attempt" in ''|*[!0-9]*) attempt=0 ;; esac
+          action=dispatch
+          next=""
+          if [ "$attempt" -ge 2 ]; then
+            echo "retry budget spent (attempt $attempt); reporting the failure"
+            action=report
+          else
+            if [ "$attempt" -eq 0 ]; then delay=60; else delay=300; fi
+            next=$((attempt + 1))
+            echo "review failed before reporting; retry ${next}/2 in ${delay}s"
+            sleep "$delay"
+          fi
+          PR_NUMBER="$pr" NEXT_ATTEMPT="$next" ACTION="$action" node <<'NODE'
+          'use strict';
+          (async () => {
+            const apiBase = String(process.env.FORGEJO_API_URL || '').replace(/\/+$/, '');
+            const repo = process.env.FORGEJO_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
+            const token = process.env.AI_REVIEW_TOKEN || '';
+            const pr = process.env.PR_NUMBER || '';
+            const action = process.env.ACTION === 'report' ? 'report' : 'dispatch';
+            if (!apiBase || !repo || !token) {
+              console.error('[ai-review] cannot handle failure: missing API URL, repository or token');
+              process.exit(1);
+            }
+            const headers = { Authorization: `token ${token}`, Accept: 'application/json' };
+
+            async function reportFailure(reason) {
+              const note = [
+                '**Bugsy [bot]** could not complete the automated review of this pull request:',
+                reason,
+                '',
+                'This is usually a transient failure. Re-run the `ai-review` workflow on this pull',
+                'request, or push a new commit to retry.',
+              ].join('\n');
+              try {
+                const res = await fetch(`${apiBase}/repos/${repo}/issues/${pr}/comments`, {
+                  method: 'POST',
+                  headers: { ...headers, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ body: note }),
+                  signal: AbortSignal.timeout(30000),
+                });
+                if (!res.ok) {
+                  const text = await res.text().catch(() => '');
+                  console.error(`[ai-review] could not post the failed-review comment: HTTP ${res.status} ${text.slice(0, 300)}`);
+                } else {
+                  console.log('[ai-review] posted the failed-review comment');
+                }
+              } catch (e) {
+                console.error(`[ai-review] could not post the failed-review comment: ${e.message}`);
+              }
+              try {
+                const res = await fetch(`${apiBase}/repos/${repo}/issues/${pr}/labels`, {
+                  method: 'POST',
+                  headers: { ...headers, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ labels: ['needs-human'] }),
+                  signal: AbortSignal.timeout(30000),
+                });
+                if (!res.ok) {
+                  const text = await res.text().catch(() => '');
+                  console.error(`[ai-review] could not apply the needs-human label: HTTP ${res.status} ${text.slice(0, 300)}`);
+                } else {
+                  console.log('[ai-review] applied label needs-human');
+                }
+              } catch (e) {
+                console.error(`[ai-review] could not apply the needs-human label: ${e.message}`);
+              }
+              for (const label of ['bugsy:changes-requested', 'bugsy:approved', 'ready-for-review']) {
+                try {
+                  const res = await fetch(`${apiBase}/repos/${repo}/issues/${pr}/labels/${encodeURIComponent(label)}`, {
+                    method: 'DELETE',
+                    headers,
+                    signal: AbortSignal.timeout(30000),
+                  });
+                  if (!res.ok && res.status !== 404) {
+                    console.error(`[ai-review] could not remove the ${label} label: HTTP ${res.status}`);
+                  }
+                } catch (e) {
+                  console.error(`[ai-review] could not remove the ${label} label: ${e.message}`);
+                }
+              }
+            }
+
+            if (action === 'report') {
+              await reportFailure('every retry attempt failed before reporting a review.');
+              process.exit(1);
+            }
+
+            let ref = 'main';
+            try {
+              const res = await fetch(`${apiBase}/repos/${repo}`, { headers, signal: AbortSignal.timeout(30000) });
+              if (res.ok) {
+                const info = await res.json();
+                if (info && info.default_branch) ref = info.default_branch;
+              }
+            } catch (e) {
+              console.error(`[ai-review] could not read the default branch (${e.message}); dispatching against main`);
+            }
+            try {
+              const res = await fetch(`${apiBase}/repos/${repo}/actions/workflows/ai-review.yml/dispatches`, {
+                method: 'POST',
+                headers: { ...headers, 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  ref,
+                  inputs: { pr_number: pr, retry_attempt: process.env.NEXT_ATTEMPT },
+                }),
+                signal: AbortSignal.timeout(30000),
+              });
+              if (!res.ok) {
+                const text = await res.text().catch(() => '');
+                console.error(`[ai-review] retry dispatch failed: HTTP ${res.status} ${text.slice(0, 300)}`);
+              } else {
+                console.log(`[ai-review] dispatched retry ${process.env.NEXT_ATTEMPT}/2 for #${pr} against ${ref}`);
+                process.exit(0);
+              }
+            } catch (e) {
+              console.error(`[ai-review] retry dispatch failed: ${e.message}`);
+            }
+            // The retry could not be dispatched: report the failure directly so
+            // the pull request never ends without a verdict.
+            await reportFailure('the review failed before reporting and the automatic retry could not be dispatched.');
+            process.exit(1);
+          })();
+          NODE
