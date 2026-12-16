@@ -2,9 +2,9 @@ name: checks
 
 # The repository's own checks on every pull request and push to main. The
 # dependency approver and the human owner both require these to be green before
-# a merge. Reconcile keeps this file in sync in every npm repository; project
-# checks live in package.json scripts (`lint`, `typecheck`, `test`, `build`),
-# not here.
+# a merge. Reconcile keeps this file in sync in every repository with a
+# package.json; project checks live in package.json scripts (`lint`,
+# `typecheck`, `test`, `build`), not here. Works with npm, pnpm and yarn.
 
 on:
   push:
@@ -34,7 +34,21 @@ jobs:
       - name: Install dependencies
         if: hashFiles('package.json') != ''
         run: |
-          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+          if [ -f pnpm-lock.yaml ]; then
+            pm="$(node -p "require('./package.json').packageManager || ''")"
+            case "$pm" in
+              pnpm@*)
+                version="${pm#pnpm@}"
+                version="${version%%+*}"
+                npm install -g "pnpm@${version}"
+                ;;
+              *) npm install -g pnpm ;;
+            esac
+            pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then
+            npm install -g yarn
+            yarn install --frozen-lockfile
+          elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
             npm ci
           else
             npm install --no-audit --no-fund
@@ -42,19 +56,35 @@ jobs:
 
       - name: Lint
         if: hashFiles('package.json') != ''
-        run: npm run lint --if-present
+        run: |
+          if [ -f pnpm-lock.yaml ]; then run=pnpm; elif [ -f yarn.lock ]; then run=yarn; else run=npm; fi
+          if node -e "process.exit(require('./package.json').scripts?.lint ? 0 : 1)"; then
+            "$run" run lint
+          fi
 
       - name: Typecheck
         if: hashFiles('package.json') != ''
-        run: npm run typecheck --if-present
+        run: |
+          if [ -f pnpm-lock.yaml ]; then run=pnpm; elif [ -f yarn.lock ]; then run=yarn; else run=npm; fi
+          if node -e "process.exit(require('./package.json').scripts?.typecheck ? 0 : 1)"; then
+            "$run" run typecheck
+          fi
 
       - name: Test
         if: hashFiles('package.json') != ''
-        run: npm run test --if-present
+        run: |
+          if [ -f pnpm-lock.yaml ]; then run=pnpm; elif [ -f yarn.lock ]; then run=yarn; else run=npm; fi
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then
+            "$run" run test
+          fi
 
       - name: Build
         if: hashFiles('package.json') != ''
-        run: npm run build --if-present
+        run: |
+          if [ -f pnpm-lock.yaml ]; then run=pnpm; elif [ -f yarn.lock ]; then run=yarn; else run=npm; fi
+          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
+            "$run" run build
+          fi
 
       - name: No package.json yet
         if: hashFiles('package.json') == ''
