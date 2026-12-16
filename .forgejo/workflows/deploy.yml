@@ -50,8 +50,12 @@ jobs:
           if [ -f pnpm-lock.yaml ]; then
             pm="$(node -p "require('./package.json').packageManager || ''")"
             case "$pm" in
-              pnpm@*) npm install -g "pnpm@${pm#pnpm@}" ;;
-              *) npm install -g pnpm@12 ;;
+              pnpm@*)
+                version="${pm#pnpm@}"
+                version="${version%%+*}"
+                npm install -g "pnpm@${version}"
+                ;;
+              *) npm install -g pnpm ;;
             esac
             pnpm install --frozen-lockfile
           elif [ -f yarn.lock ]; then
