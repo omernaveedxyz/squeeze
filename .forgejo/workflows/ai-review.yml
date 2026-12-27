@@ -26,16 +26,12 @@ name: ai-review
 # .forgejo/workflows/ai-review.yml. Edit the canonical copy, never a generated
 # one; this file is kept identical to it.
 #
-# Bugsy reviews with GLM-5.3 at the low reasoning-effort variant
-# (`glm-5.3#low`). Latency on these reviews is set by reasoning effort, not by
-# diff size: measured on this repository's pull requests, the default effort
-# needed 2-5 minutes per call while `#low` answers the same prompts in 15-30s,
-# so the low variant is what keeps a normal review under a minute and inside
-# the budgets below. A large pull request is still reviewed in batches of files
-# (40k chars each) in parallel, but batching only bounds a very large diff; it
-# is not the latency control. Each batch tries GLM first and falls back to an
-# independent second model at the same low effort when the call times out or
-# fails. A
+# Bugsy reviews with Claude Code on the Claude Pro subscription: Sonnet first,
+# with an independent Haiku fallback when a call times out or fails. A large
+# pull request is still reviewed in batches of files (40k chars each) in
+# parallel, but batching only bounds a very large diff; the per-call timeout
+# budgets below should be recalibrated after real runs. Each batch tries Sonnet
+# first and falls back to Haiku when the call times out or fails. A
 # wall-clock deadline bounds the review: when it expires, the batches that
 # finished are posted, the unreviewed files are listed, and the pull request is
 # handed to the human owner (never approved). A failed run retries itself
@@ -50,8 +46,8 @@ name: ai-review
 # write permission on the repository Actions unit (the `dispatchers` team).
 #
 # The job needs two organization-level Actions secrets:
-#   AI_LLM_API_KEY  OpenCode Go API token used by the model
-#   AI_REVIEW_TOKEN Forgejo token of the Bugsy bot account
+#   CLAUDE_CODE_OAUTH_TOKEN Claude Code subscription token used by the model
+#   AI_REVIEW_TOKEN         Forgejo token of the Bugsy bot account
 # Without them the job logs a warning and exits successfully.
 
 on:
@@ -92,33 +88,28 @@ jobs:
       AI_REVIEW_PR_NUMBER: ${{ github.event.pull_request.number }}
       AI_REVIEW_DISPATCH_PR: ${{ inputs.pr_number || github.event.inputs.pr_number }}
       AI_REVIEW_RETRY_ATTEMPT: ${{ inputs.retry_attempt || github.event.inputs.retry_attempt || '0' }}
-      AI_REVIEW_MODEL: opencode-go/glm-5.3#low
-      AI_REVIEW_FALLBACK_MODEL: opencode-go/deepseek-v4.1-flash#low
-      OPENCODE_VERSION: "2.4.2"
-      OPENCODE_API_KEY: ${{ secrets.AI_LLM_API_KEY }}
+      AI_REVIEW_MODEL: sonnet
+      AI_REVIEW_FALLBACK_MODEL: haiku
+      CLAUDE_CODE_VERSION: "2.1.352"
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      DISABLE_AUTOUPDATER: "1"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
       AI_REVIEW_TOKEN: ${{ secrets.AI_REVIEW_TOKEN }}
     steps:
-      - name: Install OpenCode
+      - name: Install Claude Code
         run: |
           set -euo pipefail
-          dest="$HOME/.cache/ai-review-opencode"
-          if [ -x "$dest/bin/opencode" ]; then
-            echo "OpenCode v${OPENCODE_VERSION} is already installed"
+          dest="$HOME/.cache/ai-review-claude"
+          bin="$dest/node_modules/.bin/claude"
+          if [ -x "$bin" ] && "$bin" --version 2>/dev/null | grep -q "$CLAUDE_CODE_VERSION"; then
+            echo "Claude Code v${CLAUDE_CODE_VERSION} is already installed"
             exit 0
           fi
-          base="https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}"
-          archive="opencode-linux-x64.tar.gz"
-          mkdir -p "$dest" /tmp/opencode-extract
-          curl -fsSL "$base/$archive" -o "/tmp/$archive"
-          curl -fsSL "$base/SHA256SUMS" -o /tmp/opencode-SHA256SUMS
-          (cd /tmp && grep " $archive\$" opencode-SHA256SUMS | sha256sum -c -)
-          tar -xzf "/tmp/$archive" -C /tmp/opencode-extract
-          bin="$(find /tmp/opencode-extract -type f -name opencode -print -quit)"
-          [ -n "$bin" ] || bin="$(find /tmp/opencode-extract -type f -perm -u+x -print -quit)"
-          test -n "$bin"
-          mkdir -p "$dest/bin"
-          install -m 0755 "$bin" "$dest/bin/opencode"
-          "$dest/bin/opencode" --version
+          mkdir -p "$dest"
+          npm install --prefix "$dest" --no-save --no-audit --no-fund --ignore-scripts \
+            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          node "$dest/node_modules/@anthropic-ai/claude-code/install.cjs"
+          "$bin" --version
 
       - name: Review the pull request
         run: |
@@ -131,28 +122,26 @@ jobs:
           const os = require('node:os');
           const path = require('node:path');
 
-          const MODEL = process.env.AI_REVIEW_MODEL || 'opencode-go/glm-5.3#low';
-          const FALLBACK_MODEL = process.env.AI_REVIEW_FALLBACK_MODEL || 'opencode-go/deepseek-v4.1-flash#low';
+          const MODEL = process.env.AI_REVIEW_MODEL || 'sonnet';
+          const FALLBACK_MODEL = process.env.AI_REVIEW_FALLBACK_MODEL || 'haiku';
           const TOKEN = process.env.AI_REVIEW_TOKEN || '';
-          const LLM_KEY = process.env.OPENCODE_API_KEY || '';
+          const LLM_KEY = process.env.CLAUDE_CODE_OAUTH_TOKEN || '';
           const REPO = process.env.FORGEJO_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
           const SHA = process.env.FORGEJO_SHA || process.env.GITHUB_SHA || '';
           const REVIEWER = (process.env.AI_REVIEW_BOT || 'bugsy').toLowerCase();
           const MAX_DIFF_CHARS = 120000;
-          // Batching bounds only a very large diff: at the low reasoning effort
-          // a full 40k batch still answers in ~15-30s, so the split exists to
-          // keep one oversized diff from monopolising a single call.
+          // Batching bounds only a very large diff: one oversized diff would
+          // otherwise monopolise a single call. The timeout budgets below are
+          // the calibration knobs for the Claude models.
           const BATCH_MAX_CHARS = 40000;
           const MAX_COMMENTS = 12;
           const BATCH_MAX_COMMENTS = 8;
           const CONCURRENCY = 3;
-          // The low-effort variants answer a batch in ~15-30s (the GLM primary)
-          // or ~70s (the deepseek fallback) when healthy. The primary budget is
-          // roughly five times its measured latency, and the fallback gets a
-          // second, independent attempt with about 1.8x headroom. Both scale
-          // with the batch size, and the two caps are chosen so primary plus
-          // fallback always fit inside the five-minute deadline (150s + 135s),
-          // even for a pathological single line that exceeds the 40k split.
+          // The primary budget is generous, and the fallback gets a second,
+          // independent attempt with its own budget. Both scale with the batch
+          // size, and the two caps are chosen so primary plus fallback always
+          // fit inside the five-minute deadline (150s + 135s), even for a
+          // pathological single line that exceeds the 40k split.
           const PRIMARY_TIMEOUT_MS = 90000;
           const PRIMARY_TIMEOUT_PER_KCHAR_MS = 1500;
           const PRIMARY_TIMEOUT_MAX_MS = 150000;
@@ -179,7 +168,7 @@ jobs:
           // workflow_dispatch sets AI_REVIEW_DISPATCH_PR; pull_request_target does not.
           const DISPATCHED_RUN = Boolean(process.env.AI_REVIEW_DISPATCH_PR);
           // Shared with the fallback step that retries a failure the script
-          // never got to handle (for example the OpenCode download failing):
+          // never got to handle (for example the Claude Code install failing):
           // once a failure is handled here — a retry dispatched, the final
           // failure reported, or an incomplete review that must not retry —
           // the marker tells that step to stand down.
@@ -210,7 +199,7 @@ jobs:
           if (!apiBase) fail('cannot determine the Forgejo API URL');
           if (!REPO) fail('cannot determine the repository (GITHUB_REPOSITORY is empty)');
           if (!TOKEN) { warn('AI_REVIEW_TOKEN is empty; skipping the review'); process.exit(0); }
-          if (!LLM_KEY) { warn('AI_LLM_API_KEY is empty; skipping the review'); process.exit(0); }
+          if (!LLM_KEY) { warn('CLAUDE_CODE_OAUTH_TOKEN is empty; skipping the review'); process.exit(0); }
           info(`reviewing ${REPO} via ${apiBase} with ${MODEL}`);
 
           let stage = 'starting';
@@ -336,16 +325,20 @@ jobs:
           }
 
           function extractModelText(stdout) {
-            let text = '';
-            for (const line of stdout.split('\n')) {
-              if (!line.trim()) continue;
+            const raw = String(stdout || '').trim();
+            if (!raw) return '';
+            const candidates = [raw, ...raw.split('\n').map((line) => line.trim()).filter(Boolean).reverse()];
+            for (const candidate of candidates) {
               let ev;
-              try { ev = JSON.parse(line); } catch { continue; }
-              if (ev && ev.type === 'text' && ev.part && ev.part.type === 'text' && typeof ev.part.text === 'string') {
-                text = ev.part.text;
+              try { ev = JSON.parse(candidate); } catch { continue; }
+              if (ev && typeof ev.result === 'string') return ev.result;
+              if (Array.isArray(ev)) {
+                for (const item of ev) {
+                  if (item && typeof item.result === 'string') return item.result;
+                }
               }
             }
-            return text;
+            return '';
           }
 
           function extractJson(text) {
@@ -638,11 +631,13 @@ jobs:
           function runModel(model, promptPath, instruction, timeoutMs) {
             return new Promise((resolve) => {
               const started = Date.now();
-              const child = spawn('opencode', [
-                'run', '--standalone', '--format', 'json', '-m', model,
-                '--file', promptPath,
-                instruction,
-              ], { cwd: os.tmpdir(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+              const prompt = fs.readFileSync(promptPath, 'utf8') + '\n\n' + instruction;
+              const child = spawn('claude', [
+                '-p', '--output-format', 'json', '--model', model,
+                '--tools', '', '--no-session-persistence',
+              ], { cwd: os.tmpdir(), env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+              child.stdin.on('error', () => {});
+              child.stdin.end(prompt);
               const MAX_BUFFER = 64 * 1024 * 1024;
               let stdout = '';
               let stderr = '';
@@ -1145,10 +1140,10 @@ jobs:
             process.exit(1);
           });
           NODE
-          PATH="$HOME/.cache/ai-review-opencode/bin:$PATH" node /tmp/ai-review.js
+          PATH="$HOME/.cache/ai-review-claude/node_modules/.bin:$PATH" node /tmp/ai-review.js
 
       # A failure before the review script could handle it (for example the
-      # OpenCode download timing out) still retries on the same ladder. The
+      # Claude Code install timing out) still retries on the same ladder. The
       # script writes the marker once it has dispatched a retry or reported the
       # final failure, so the two paths never both retry.
       - name: Retry a failed review
